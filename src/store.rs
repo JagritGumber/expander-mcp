@@ -20,6 +20,12 @@ pub struct PromptSummary {
 }
 
 #[derive(Debug, Clone)]
+pub struct PromptEntry {
+    pub summary: PromptSummary,
+    pub content: Option<String>,
+}
+
+#[derive(Debug, Clone)]
 pub struct PromptStore {
     root: PathBuf,
 }
@@ -135,6 +141,14 @@ impl PromptStore {
     }
 
     pub fn list(&self) -> Result<Vec<PromptSummary>, String> {
+        Ok(self
+            .list_entries()?
+            .into_iter()
+            .map(|entry| entry.summary)
+            .collect())
+    }
+
+    pub fn list_entries(&self) -> Result<Vec<PromptEntry>, String> {
         if !self.root.exists() {
             return Ok(Vec::new());
         }
@@ -169,14 +183,17 @@ impl PromptStore {
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
                 Err(error) => return Err(format!("could not read prompt '{name}': {error}")),
             };
-            let description = match String::from_utf8(bytes) {
-                Ok(content) => first_line(&content),
-                Err(_) => UNREADABLE_UTF8_DESCRIPTION.to_string(),
+            let (description, content) = match String::from_utf8(bytes) {
+                Ok(content) => (first_line(&content), Some(content)),
+                Err(_) => (UNREADABLE_UTF8_DESCRIPTION.to_string(), None),
             };
-            prompts.push(PromptSummary { name, description });
+            prompts.push(PromptEntry {
+                summary: PromptSummary { name, description },
+                content,
+            });
         }
 
-        prompts.sort_by(|left, right| left.name.cmp(&right.name));
+        prompts.sort_by(|left, right| left.summary.name.cmp(&right.summary.name));
         Ok(prompts)
     }
 

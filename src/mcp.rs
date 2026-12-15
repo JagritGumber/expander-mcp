@@ -6,9 +6,16 @@ use std::io::{self, BufRead, Write};
 
 pub fn serve(store: PromptStore) -> Result<(), String> {
     let stdin = io::stdin();
-    let mut stdout = io::stdout().lock();
+    let stdout = io::stdout().lock();
+    serve_io(&store, stdin.lock(), stdout)
+}
 
-    for line in stdin.lock().lines() {
+pub fn serve_io<R: BufRead, W: Write>(
+    store: &PromptStore,
+    reader: R,
+    mut writer: W,
+) -> Result<(), String> {
+    for line in reader.lines() {
         let line = line.map_err(|error| format!("could not read MCP input: {error}"))?;
         if line.trim().is_empty() {
             continue;
@@ -17,19 +24,27 @@ pub fn serve(store: PromptStore) -> Result<(), String> {
             Ok(request) => request,
             Err(error) => {
                 write_response(
-                    &mut stdout,
-                    &json!({"jsonrpc":"2.0","id":null,"error":{"code":-32700,"message":format!("Parse error: {error}")}}),
+                    &mut writer,
+                    &jsonrpc_error(Value::Null, -32700, format!("Parse error: {error}")),
                 )?;
                 continue;
             }
         };
 
-        if let Some(response) = handle_request(&store, &request) {
-            write_response(&mut stdout, &response)?;
+        if let Some(response) = handle_request(store, &request) {
+            write_response(&mut writer, &response)?;
         }
     }
 
     Ok(())
+}
+
+fn jsonrpc_error(id: Value, code: i64, message: impl Into<String>) -> Value {
+    json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "error": {"code": code, "message": message.into()}
+    })
 }
 
 fn write_response(writer: &mut impl Write, response: &Value) -> Result<(), String> {
@@ -41,16 +56,64 @@ fn write_response(writer: &mut impl Write, response: &Value) -> Result<(), Strin
         .map_err(|error| format!("could not write MCP response: {error}"))
 }
 
+fn is_valid_id(id: &Value) -> bool {
+    matches!(id, Value::Null | Value::Number(_) | Value::String(_))
+}
+
 fn handle_request(store: &PromptStore, request: &Value) -> Option<Value> {
-    let id = request.get("id").cloned();
-    let method = request
+    let Some(object) = request.as_object() else {
+        return Some(jsonrpc_error(
+            Value::Null,
+            -32600,
+            "Invalid Request: expected a JSON object",
+        ));
+    };
+
+    let raw_id = object.get("id");
+    if let Some(id) = raw_id {
+        if !is_valid_id(id) {
+            return Some(jsonrpc_error(
+                Value::Null,
+                -32600,
+                "Invalid Request: 'id' must be a string, number, or null",
+            ));
+        }
+    }
+
+    if object.get("jsonrpc").and_then(Value::as_str) != Some("2.0") {
+        return Some(jsonrpc_error(
+            raw_id.cloned().unwrap_or(Value::Null),
+            -32600,
+            "Invalid Request: 'jsonrpc' must be \"2.0\"",
+        ));
+    }
+
+    let Some(method) = object
         .get("method")
         .and_then(Value::as_str)
-        .unwrap_or_default();
-    let params = request.get("params").cloned().unwrap_or_else(|| json!({}));
+        .filter(|method| !method.is_empty())
+    else {
+        return Some(jsonrpc_error(
+            raw_id.cloned().unwrap_or(Value::Null),
+            -32600,
+            "Invalid Request: 'method' must be a non-empty string",
+        ));
+    };
 
-    id.as_ref()?;
-    let id = id.unwrap_or(Value::Null);
+    // Valid JSON-RPC 2.0 notifications omit `id` and expect no response.
+    let id = raw_id?.clone();
+
+    let params = match object.get("params") {
+        None | Some(Value::Null) => json!({}),
+        Some(value) if value.is_object() => value.clone(),
+        Some(_) => {
+            return Some(jsonrpc_error(
+                id,
+                -32602,
+                "Invalid params: 'params' must be an object",
+            ));
+        }
+    };
 
     let result = match method {
         "initialize" => Ok(json!({
@@ -68,30 +131,30 @@ fn handle_request(store: &PromptStore, request: &Value) -> Option<Value> {
         "ping" | "logging/setLevel" => Ok(json!({})),
         "tools/list" => Ok(json!({"tools": tools()})),
         "tools/call" => Ok(call_tool(store, &params)),
-        "prompts/list" => store.list().map(|prompts| {
-            json!({"prompts": prompts.into_iter().map(|prompt| {
-                let content = store.get(&prompt.name).unwrap_or_default();
+        "prompts/list" => store.list_entries().map(|entries| {
+            json!({"prompts": entries.into_iter().map(|entry| {
+                let content = entry.content.as_deref().unwrap_or_default();
                 json!({
-                    "name": prompt.name,
-                    "title": prompt.name,
-                    "description": prompt.description,
-                    "arguments": prompt_arguments(&content)
+                    "name": entry.summary.name,
+                    "title": entry.summary.name,
+                    "description": entry.summary.description,
+                    "arguments": prompt_arguments(content)
                 })
             }).collect::<Vec<_>>()})
         }),
         "prompts/get" => get_mcp_prompt(store, &params),
         _ => {
-            return Some(json!({
-                "jsonrpc": "2.0",
-                "id": id,
-                "error": {"code": -32601, "message": format!("Method not found: {method}")}
-            }));
+            return Some(jsonrpc_error(
+                id,
+                -32601,
+                format!("Method not found: {method}"),
+            ));
         }
     };
 
     Some(match result {
         Ok(result) => json!({"jsonrpc":"2.0","id":id,"result":result}),
-        Err(message) => json!({"jsonrpc":"2.0","id":id,"error":{"code":-32602,"message":message}}),
+        Err(message) => jsonrpc_error(id, -32602, message),
     })
 }
 
@@ -142,42 +205,52 @@ fn tools() -> Vec<Value> {
 }
 
 fn call_tool(store: &PromptStore, params: &Value) -> Value {
-    let name = params
-        .get("name")
-        .and_then(Value::as_str)
-        .unwrap_or_default();
-    let arguments = params
-        .get("arguments")
-        .cloned()
-        .unwrap_or_else(|| json!({}));
+    let result = execute_tool(store, params);
+    match result {
+        Ok((value, text)) => {
+            let text = text.unwrap_or_else(|| {
+                serde_json::to_string_pretty(&value).unwrap_or_else(|_| value.to_string())
+            });
+            json!({"content":[{"type":"text","text":text}],"structuredContent":value})
+        }
+        Err(message) => json!({"content":[{"type":"text","text":message}],"isError":true}),
+    }
+}
+
+fn execute_tool(store: &PromptStore, params: &Value) -> Result<(Value, Option<String>), String> {
+    let name = required_string(params, "name")?;
+    let arguments = match params.get("arguments") {
+        None | Some(Value::Null) => json!({}),
+        Some(value) if value.is_object() => value.clone(),
+        Some(_) => return Err("'arguments' must be an object".into()),
+    };
 
     // Each tool returns its structured result, plus the text to show when that
     // should be more than the result printed as JSON.
-    let result = match name {
-        "set_prompt" => required_string(&arguments, "name").and_then(|prompt_name| {
-            required_string(&arguments, "prompt").and_then(|prompt| {
-                let expected = arguments.get("expected_version").and_then(Value::as_str);
-                store.set_checked(prompt_name, prompt, expected)?;
-                Ok((
-                    json!({"name":prompt_name,"saved":true,"version":store::version(prompt)}),
-                    None,
-                ))
-            })
-        }),
-        "expand_prompt" => required_string(&arguments, "name").and_then(|prompt_name| {
+    match name {
+        "set_prompt" => {
+            let prompt_name = required_string(&arguments, "name")?;
+            let prompt = required_string(&arguments, "prompt")?;
+            let expected = optional_non_empty_string(&arguments, "expected_version")?;
+            store.set_checked(prompt_name, prompt, expected)?;
+            Ok((
+                json!({"name":prompt_name,"saved":true,"version":store::version(prompt)}),
+                None,
+            ))
+        }
+        "expand_prompt" => {
+            let prompt_name = required_string(&arguments, "name")?;
+            let values = optional_string(&arguments, "arguments")?.unwrap_or_default();
             let prompt = store.get(prompt_name)?;
-            let values = arguments
-                .get("arguments")
-                .and_then(Value::as_str)
-                .unwrap_or_default();
             let expansion = template::expand(&prompt, values);
             let text = expansion.text.clone() + &unresolved_note(&expansion.unresolved);
             Ok((
                 json!({"name":prompt_name,"prompt":expansion.text,"unresolved":expansion.unresolved}),
                 Some(text),
             ))
-        }),
-        "get_prompt" => required_string(&arguments, "name").and_then(|prompt_name| {
+        }
+        "get_prompt" => {
+            let prompt_name = required_string(&arguments, "name")?;
             let prompt = store.get(prompt_name)?;
             Ok((
                 json!({
@@ -189,25 +262,16 @@ fn call_tool(store: &PromptStore, params: &Value) -> Value {
                 }),
                 None,
             ))
-        }),
+        }
         "list_prompts" => store
             .list()
             .map(|prompts| (json!({"prompts":prompts}), None)),
-        "delete_prompt" => required_string(&arguments, "name").and_then(|prompt_name| {
+        "delete_prompt" => {
+            let prompt_name = required_string(&arguments, "name")?;
             store.delete(prompt_name)?;
             Ok((json!({"name":prompt_name,"deleted":true}), None))
-        }),
-        _ => Err(format!("unknown tool '{name}'")),
-    };
-
-    match result {
-        Ok((value, text)) => {
-            let text = text.unwrap_or_else(|| {
-                serde_json::to_string_pretty(&value).unwrap_or_else(|_| value.to_string())
-            });
-            json!({"content":[{"type":"text","text":text}],"structuredContent":value})
         }
-        Err(message) => json!({"content":[{"type":"text","text":message}],"isError":true}),
+        _ => Err(format!("unknown tool '{name}'")),
     }
 }
 
@@ -289,35 +353,50 @@ fn prompt_arguments(prompt: &str) -> Vec<Value> {
 
 fn get_mcp_prompt(store: &PromptStore, params: &Value) -> Result<Value, String> {
     let name = required_string(params, "name")?;
+    let supplied = match params.get("arguments") {
+        None | Some(Value::Null) => None,
+        Some(value) => Some(
+            value
+                .as_object()
+                .ok_or_else(|| "'arguments' must be an object".to_string())?,
+        ),
+    };
+    let positional = match supplied.and_then(|values| values.get("arguments")) {
+        None | Some(Value::Null) => "",
+        Some(value) => value
+            .as_str()
+            .ok_or_else(|| "argument 'arguments' must be a string".to_string())?,
+    };
     let prompt = store.get(name)?;
-    let supplied = params.get("arguments").and_then(Value::as_object);
-    let positional = supplied
-        .and_then(|values| values.get("arguments"))
-        .and_then(Value::as_str)
-        .unwrap_or_default();
     let blanks: HashSet<String> = template::placeholders(&prompt)
         .into_iter()
         .map(|blank| blank.name)
         .collect();
     // A field left empty means "let the agent infer it". A value like `FOCUS=perf` names its
     // blank, because clients that split input by position may put it in another field.
-    let named: HashMap<String, String> = supplied
-        .into_iter()
-        .flatten()
-        .filter(|(key, _)| key.as_str() != "arguments")
-        .filter_map(|(key, value)| {
-            let value = value
+    let mut named = HashMap::new();
+    if let Some(entries) = supplied {
+        for (key, raw_value) in entries {
+            if key.as_str() == "arguments" || raw_value.is_null() {
+                continue;
+            }
+            let raw_str = raw_value
                 .as_str()
-                .map(str::trim)
-                .filter(|value| !value.is_empty())?;
-            Some(match value.split_once('=') {
-                Some((blank, value)) if blanks.contains(blank) => {
-                    (blank.to_string(), value.to_string())
+                .ok_or_else(|| format!("argument '{key}' must be a string"))?;
+            let value = raw_str.trim();
+            if value.is_empty() {
+                continue;
+            }
+            match value.split_once('=') {
+                Some((blank, mapped)) if blanks.contains(blank) => {
+                    named.insert(blank.to_string(), mapped.to_string());
                 }
-                _ => (key.clone(), value.to_string()),
-            })
-        })
-        .collect();
+                _ => {
+                    named.insert(key.clone(), value.to_string());
+                }
+            }
+        }
+    }
     let expansion = template::expand_with(&prompt, positional, &named);
     Ok(json!({
         "description": format!("Expanded saved prompt '{name}'"),
@@ -333,18 +412,60 @@ fn required_string<'a>(value: &'a Value, key: &str) -> Result<&'a str, String> {
         .ok_or_else(|| format!("'{key}' must be a non-empty string"))
 }
 
+fn optional_string<'a>(value: &'a Value, key: &str) -> Result<Option<&'a str>, String> {
+    match value.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(field) => field
+            .as_str()
+            .map(Some)
+            .ok_or_else(|| format!("'{key}' must be a string")),
+    }
+}
+
+fn optional_non_empty_string<'a>(value: &'a Value, key: &str) -> Result<Option<&'a str>, String> {
+    match optional_string(value, key)? {
+        None => Ok(None),
+        Some("") => Err(format!("'{key}' must be a non-empty string")),
+        Some(text) => Ok(Some(text)),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::env;
-    use std::time::{SystemTime, UNIX_EPOCH};
+    use std::io::Cursor;
+    use std::sync::atomic::{AtomicU64, Ordering};
 
-    fn store() -> PromptStore {
-        let suffix = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        PromptStore::new(env::temp_dir().join(format!("expander-mcp-protocol-test-{suffix}")))
+    static TEST_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+    struct TestStore(PromptStore);
+
+    impl TestStore {
+        fn new() -> Self {
+            let seq = TEST_COUNTER.fetch_add(1, Ordering::Relaxed);
+            Self(PromptStore::new(env::temp_dir().join(format!(
+                "expander-mcp-protocol-test-{}-{seq}",
+                std::process::id()
+            ))))
+        }
+    }
+
+    impl std::ops::Deref for TestStore {
+        type Target = PromptStore;
+        fn deref(&self) -> &Self::Target {
+            &self.0
+        }
+    }
+
+    impl Drop for TestStore {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(self.0.root());
+        }
+    }
+
+    fn store() -> TestStore {
+        TestStore::new()
     }
 
     #[test]
@@ -587,5 +708,132 @@ mod tests {
     fn ignores_notifications() {
         let notification = json!({"jsonrpc":"2.0","method":"notifications/initialized"});
         assert!(handle_request(&store(), &notification).is_none());
+    }
+
+    #[test]
+    fn rejects_invalid_jsonrpc_requests_with_standard_error_codes() {
+        let store = store();
+
+        for invalid in [
+            json!([]),
+            json!("hello"),
+            json!(42),
+            json!({"jsonrpc":"1.0","id":1,"method":"ping"}),
+            json!({"jsonrpc":"2.0","id":1}),
+            json!({"jsonrpc":"2.0","id":1,"method":""}),
+            json!({"jsonrpc":"2.0","id":true,"method":"ping"}),
+        ] {
+            let response = handle_request(&store, &invalid).unwrap();
+            assert_eq!(
+                response["error"]["code"], -32600,
+                "expected -32600 for {invalid}, got {response}"
+            );
+        }
+
+        let bad_params = json!({"jsonrpc":"2.0","id":5,"method":"tools/call","params":"oops"});
+        let response = handle_request(&store, &bad_params).unwrap();
+        assert_eq!(response["id"], 5);
+        assert_eq!(response["error"]["code"], -32602);
+
+        let unknown = json!({"jsonrpc":"2.0","id":"req-1","method":"unknown/method"});
+        let response = handle_request(&store, &unknown).unwrap();
+        assert_eq!(response["id"], "req-1");
+        assert_eq!(response["error"]["code"], -32601);
+    }
+
+    #[test]
+    fn rejects_wrong_parameter_types_instead_of_silently_ignoring_them() {
+        let store = store();
+        save(&store, "review", "Check {{FILE}}.");
+
+        // Non-string expected_version must fail instead of silently bypassing version check.
+        let bad_version = call(
+            &store,
+            "tools/call",
+            json!({"name":"set_prompt","arguments":{"name":"review","prompt":"Replaced.","expected_version":123}}),
+        );
+        assert_eq!(bad_version["isError"], true);
+        assert_eq!(store.get("review").unwrap(), "Check {{FILE}}.");
+
+        // Empty expected_version must also fail.
+        let empty_version = call(
+            &store,
+            "tools/call",
+            json!({"name":"set_prompt","arguments":{"name":"review","prompt":"Replaced.","expected_version":""}}),
+        );
+        assert_eq!(empty_version["isError"], true);
+        assert_eq!(store.get("review").unwrap(), "Check {{FILE}}.");
+
+        // Non-string arguments in expand_prompt must fail.
+        let bad_args = call(
+            &store,
+            "tools/call",
+            json!({"name":"expand_prompt","arguments":{"name":"review","arguments":{"FILE":"a.rs"}}}),
+        );
+        assert_eq!(bad_args["isError"], true);
+
+        // Non-object arguments in prompts/get must return JSON-RPC -32602.
+        let bad_prompt_args = json!({
+            "jsonrpc":"2.0","id":7,"method":"prompts/get",
+            "params":{"name":"review","arguments":"FILE=a.rs"}
+        });
+        let response = handle_request(&store, &bad_prompt_args).unwrap();
+        assert_eq!(response["error"]["code"], -32602);
+
+        // Non-string field inside prompts/get arguments must return JSON-RPC -32602.
+        let bad_field = json!({
+            "jsonrpc":"2.0","id":8,"method":"prompts/get",
+            "params":{"name":"review","arguments":{"FILE":42}}
+        });
+        let response = handle_request(&store, &bad_field).unwrap();
+        assert_eq!(response["error"]["code"], -32602);
+    }
+
+    #[test]
+    fn serves_complete_newline_delimited_jsonrpc_session() {
+        let store = store();
+        let input = [
+            "",
+            "{not valid json",
+            r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18"}}"#,
+            r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#,
+            r#"{"jsonrpc":"2.0","id":2,"method":"ping"}"#,
+            r#"{"jsonrpc":"2.0","id":3,"method":"tools/list"}"#,
+            r#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"set_prompt","arguments":{"name":"greet","prompt":"Hello {{NAME}}."}}}"#,
+            r#"{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"list_prompts","arguments":{}}}"#,
+            r#"{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"delete_prompt","arguments":{"name":"greet"}}}"#,
+        ]
+        .join("\n");
+
+        let mut output = Vec::new();
+        serve_io(&store, Cursor::new(input.as_bytes()), &mut output).unwrap();
+        let lines: Vec<Value> = String::from_utf8(output)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+
+        // 1 parse error + 6 requests (blank line and notification emit nothing).
+        assert_eq!(lines.len(), 7);
+        assert_eq!(lines[0]["error"]["code"], -32700);
+        assert_eq!(lines[1]["id"], 1);
+        assert_eq!(lines[1]["result"]["serverInfo"]["name"], "expander-mcp");
+        assert_eq!(lines[2]["id"], 2);
+        assert_eq!(lines[2]["result"], json!({}));
+        assert_eq!(lines[3]["id"], 3);
+        assert_eq!(lines[3]["result"]["tools"].as_array().unwrap().len(), 5);
+        assert_eq!(lines[4]["id"], 4);
+        assert_eq!(lines[4]["result"]["structuredContent"]["saved"], true);
+        assert_eq!(lines[5]["id"], 5);
+        assert_eq!(
+            lines[5]["result"]["structuredContent"]["prompts"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(lines[6]["id"], 6);
+        assert_eq!(lines[6]["result"]["structuredContent"]["deleted"], true);
+        assert!(store.list().unwrap().is_empty());
     }
 }
