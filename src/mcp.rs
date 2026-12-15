@@ -1,4 +1,4 @@
-use crate::store::{self, PromptStore};
+use crate::store::{self, ListQuery, PromptStore};
 use crate::template::{self, Placeholder};
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
@@ -131,17 +131,7 @@ fn handle_request(store: &PromptStore, request: &Value) -> Option<Value> {
         "ping" | "logging/setLevel" => Ok(json!({})),
         "tools/list" => Ok(json!({"tools": tools()})),
         "tools/call" => Ok(call_tool(store, &params)),
-        "prompts/list" => store.list_entries().map(|entries| {
-            json!({"prompts": entries.into_iter().map(|entry| {
-                let content = entry.content.as_deref().unwrap_or_default();
-                json!({
-                    "name": entry.summary.name,
-                    "title": entry.summary.name,
-                    "description": entry.summary.description,
-                    "arguments": prompt_arguments(content)
-                })
-            }).collect::<Vec<_>>()})
-        }),
+        "prompts/list" => list_mcp_prompts(store, &params),
         "prompts/get" => get_mcp_prompt(store, &params),
         _ => {
             return Some(jsonrpc_error(
@@ -190,8 +180,13 @@ fn tools() -> Vec<Value> {
         json!({
             "name":"list_prompts",
             "title":"List prompts",
-            "description":"List locally saved prompt names and short previews.",
-            "inputSchema":{"type":"object","properties":{},"additionalProperties":false}
+            "description":"List locally saved prompt names and short previews, with optional prefix/query filtering and cursor pagination.",
+            "inputSchema":{"type":"object","properties":{
+                "prefix":{"type":"string","description":"Optional prompt name prefix filter"},
+                "query":{"type":"string","description":"Optional case-insensitive substring matched against prompt names and contents"},
+                "cursor":{"type":"string","description":"Optional pagination cursor returned as nextCursor by a previous call"},
+                "limit":{"type":"integer","minimum":1,"description":"Optional maximum number of prompts to return per page"}
+            },"additionalProperties":false}
         }),
         json!({
             "name":"delete_prompt",
@@ -282,9 +277,31 @@ fn execute_tool(store: &PromptStore, params: &Value) -> Result<(Value, Option<St
                 None,
             ))
         }
-        "list_prompts" => store
-            .list()
-            .map(|prompts| (json!({"prompts":prompts}), None)),
+        "list_prompts" => {
+            let prefix = optional_string(&arguments, "prefix")?;
+            let query = optional_string(&arguments, "query")?;
+            let cursor = optional_non_empty_string(&arguments, "cursor")?;
+            let limit = optional_positive_usize(&arguments, "limit")?;
+            let page = store.list_page(&ListQuery {
+                prefix,
+                query,
+                cursor,
+                limit,
+            })?;
+            let prompts: Vec<_> = page
+                .entries
+                .into_iter()
+                .map(|entry| entry.summary)
+                .collect();
+            let mut payload = json!({
+                "prompts": prompts,
+                "total": page.total_matched,
+            });
+            if let Some(next_cursor) = page.next_cursor {
+                payload["nextCursor"] = json!(next_cursor);
+            }
+            Ok((payload, None))
+        }
         "delete_prompt" => {
             let prompt_name = required_string(&arguments, "name")?;
             store.delete(prompt_name)?;
@@ -401,6 +418,37 @@ fn prompt_arguments(prompt: &str) -> Vec<Value> {
         arguments.push(json!({"name": blank.name, "description": description, "required": false}));
     }
     arguments
+}
+
+fn list_mcp_prompts(store: &PromptStore, params: &Value) -> Result<Value, String> {
+    let prefix = optional_string(params, "prefix")?;
+    let query = optional_string(params, "query")?;
+    let cursor = optional_non_empty_string(params, "cursor")?;
+    let limit = optional_positive_usize(params, "limit")?;
+    let page = store.list_page(&ListQuery {
+        prefix,
+        query,
+        cursor,
+        limit,
+    })?;
+    let prompts: Vec<Value> = page
+        .entries
+        .into_iter()
+        .map(|entry| {
+            let content = entry.content.as_deref().unwrap_or_default();
+            json!({
+                "name": entry.summary.name,
+                "title": entry.summary.name,
+                "description": entry.summary.description,
+                "arguments": prompt_arguments(content)
+            })
+        })
+        .collect();
+    let mut payload = json!({"prompts": prompts});
+    if let Some(next_cursor) = page.next_cursor {
+        payload["nextCursor"] = json!(next_cursor);
+    }
+    Ok(payload)
 }
 
 fn get_mcp_prompt(store: &PromptStore, params: &Value) -> Result<Value, String> {
@@ -1006,5 +1054,88 @@ mod tests {
         );
         assert_eq!(undo["structuredContent"]["restored"], true);
         assert_eq!(store.get("review").unwrap(), "Third draft.");
+    }
+
+    #[test]
+    fn list_prompts_and_prompts_list_support_filtering_and_cursor_pagination() {
+        let store = store();
+        for idx in 0..10 {
+            let group = if idx < 6 { "code" } else { "docs" };
+            let tag = if idx % 2 == 0 { "Rust" } else { "Python" };
+            save(
+                &store,
+                &format!("{group}-{idx:02}"),
+                &format!("Guide for {tag} workflow #{idx}"),
+            );
+        }
+
+        // Paginate list_prompts with prefix + query + limit.
+        let page1 = call(
+            &store,
+            "tools/call",
+            json!({
+                "name":"list_prompts",
+                "arguments":{"prefix":"code-","query":"rust","limit":2}
+            }),
+        );
+        let sc1 = &page1["structuredContent"];
+        assert_eq!(sc1["total"], 3);
+        assert_eq!(sc1["prompts"].as_array().unwrap().len(), 2);
+        assert_eq!(sc1["prompts"][0]["name"], "code-00");
+        assert_eq!(sc1["prompts"][1]["name"], "code-02");
+        let cursor = sc1["nextCursor"].as_str().unwrap().to_string();
+
+        let page2 = call(
+            &store,
+            "tools/call",
+            json!({
+                "name":"list_prompts",
+                "arguments":{"prefix":"code-","query":"rust","limit":2,"cursor":cursor}
+            }),
+        );
+        let sc2 = &page2["structuredContent"];
+        assert_eq!(sc2["total"], 3);
+        assert_eq!(sc2["prompts"].as_array().unwrap().len(), 1);
+        assert_eq!(sc2["prompts"][0]["name"], "code-04");
+        assert!(sc2.get("nextCursor").is_none());
+
+        // Paginate native MCP prompts/list with cursor and limit.
+        let mut names = Vec::new();
+        let mut next: Option<String> = None;
+        loop {
+            let mut params = json!({"limit": 3});
+            if let Some(ref c) = next {
+                params["cursor"] = json!(c);
+            }
+            let page = call(&store, "prompts/list", params);
+            for item in page["prompts"].as_array().unwrap() {
+                names.push(item["name"].as_str().unwrap().to_string());
+            }
+            next = page
+                .get("nextCursor")
+                .and_then(Value::as_str)
+                .map(str::to_owned);
+            if next.is_none() {
+                break;
+            }
+        }
+        assert_eq!(names.len(), 10);
+        assert_eq!(names[0], "code-00");
+        assert_eq!(names[9], "docs-09");
+
+        // Invalid cursor / limit rejected cleanly on both prompts/list and list_prompts.
+        let bad_native = handle_request(
+            &store,
+            &json!({"jsonrpc":"2.0","id":9,"method":"prompts/list","params":{"cursor":"bad"}}),
+        )
+        .unwrap();
+        assert_eq!(bad_native["error"]["code"], -32602);
+
+        let bad_tool = call(
+            &store,
+            "tools/call",
+            json!({"name":"list_prompts","arguments":{"limit":0}}),
+        );
+        assert_eq!(bad_tool["isError"], true);
     }
 }

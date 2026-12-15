@@ -175,6 +175,7 @@ impl PromptStore {
             .map_err(|_| format!("prompt '{name}' is corrupted (not valid UTF-8)"))
     }
 
+    #[cfg(test)]
     pub fn list(&self) -> Result<Vec<PromptSummary>, String> {
         Ok(self
             .list_entries()?

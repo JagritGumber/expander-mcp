@@ -418,3 +418,132 @@ fn mcp_prompt_history_and_restore_over_stdio() {
         "V1 audit"
     );
 }
+
+#[test]
+fn cli_and_mcp_list_search_prefix_and_cursor_pagination() {
+    let env = TempDir::new();
+
+    for idx in 0..12 {
+        let prefix = if idx < 7 { "code" } else { "docs" };
+        let topic = if idx % 2 == 0 { "Rust" } else { "TypeScript" };
+        let name = format!("{prefix}-{idx:02}");
+        let body = format!("Checklist for {topic} task {idx}.");
+        assert!(env.run(&["set", &name, &body], None).status.success());
+    }
+
+    // CLI JSON pagination with prefix and case-insensitive query.
+    let mut collected = Vec::new();
+    let mut cursor: Option<String> = None;
+    loop {
+        let mut args = vec![
+            "list".to_string(),
+            "--prefix".to_string(),
+            "code-".to_string(),
+            "--query".to_string(),
+            "rust".to_string(),
+            "--limit".to_string(),
+            "2".to_string(),
+            "--json".to_string(),
+        ];
+        if let Some(ref c) = cursor {
+            args.push("--cursor".to_string());
+            args.push(c.clone());
+        }
+        let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
+        let output = env.run(&arg_refs, None);
+        assert!(output.status.success());
+        let page: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(page["total"], 4);
+        for item in page["prompts"].as_array().unwrap() {
+            collected.push(item["name"].as_str().unwrap().to_string());
+        }
+        cursor = page
+            .get("nextCursor")
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+        if cursor.is_none() {
+            break;
+        }
+    }
+    assert_eq!(collected, vec!["code-00", "code-02", "code-04", "code-06"]);
+
+    // Plain-text CLI list emits nextCursor when paginated and accepts it on the next page.
+    let plain1 = env.run(&["list", "--prefix=docs-", "--limit=2"], None);
+    assert!(plain1.status.success());
+    let plain1_text = String::from_utf8(plain1.stdout).unwrap();
+    let next_line = plain1_text
+        .lines()
+        .find(|line| line.starts_with("nextCursor: "))
+        .unwrap();
+    let next_cursor = next_line.strip_prefix("nextCursor: ").unwrap();
+
+    let plain2 = env.run(
+        &[
+            "list",
+            "--prefix=docs-",
+            "--limit=10",
+            "--cursor",
+            next_cursor,
+        ],
+        None,
+    );
+    assert!(plain2.status.success());
+    let plain2_text = String::from_utf8(plain2.stdout).unwrap();
+    assert!(!plain2_text.contains("nextCursor:"));
+    assert!(plain2_text.contains("docs-09"));
+    assert!(plain2_text.contains("docs-11"));
+
+    // Invalid CLI flags fail cleanly.
+    for bad in [
+        &["list", "--limit", "0"][..],
+        &["list", "--cursor", "invalid"][..],
+        &["list", "--prefix"][..],
+    ] {
+        assert!(
+            !env.run(bad, None).status.success(),
+            "expected failure for {bad:?}"
+        );
+    }
+
+    // MCP stdio pagination for both prompts/list and list_prompts.
+    let session = [
+        r#"{"jsonrpc":"2.0","id":1,"method":"prompts/list","params":{"prefix":"docs-","limit":2}}"#,
+        r#"{"jsonrpc":"2.0","id":2,"method":"prompts/list","params":{"prefix":"docs-","limit":5,"cursor":"after:docs-08"}}"#,
+        r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"list_prompts","arguments":{"query":"typescript","limit":2}}}"#,
+        r#"{"jsonrpc":"2.0","id":4,"method":"prompts/list","params":{"cursor":"bad-cursor"}}"#,
+    ]
+    .join("\n")
+        + "\n";
+    let output = env.run(&["serve"], Some(&session));
+    assert!(output.status.success());
+    let responses: Vec<Value> = String::from_utf8(output.stdout)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+
+    assert_eq!(
+        responses[0]["result"]["prompts"].as_array().unwrap().len(),
+        2
+    );
+    assert_eq!(responses[0]["result"]["nextCursor"], "after:docs-08");
+    assert_eq!(
+        responses[1]["result"]["prompts"].as_array().unwrap().len(),
+        3
+    );
+    assert!(responses[1]["result"].get("nextCursor").is_none());
+    assert_eq!(responses[2]["result"]["structuredContent"]["total"], 6);
+    assert_eq!(
+        responses[2]["result"]["structuredContent"]["prompts"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+    assert!(
+        responses[2]["result"]["structuredContent"]
+            .get("nextCursor")
+            .is_some()
+    );
+    assert_eq!(responses[3]["error"]["code"], -32602);
+}
