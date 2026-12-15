@@ -1,10 +1,12 @@
 use crate::bundle::{ConflictMode, export_bundle, import_bundle};
+use crate::completions::{self, Shell};
 use crate::diff::{self, DiffOp};
+use crate::inspect;
 use crate::mcp;
 use crate::store::{self, PromptMetadata, PromptStore};
-use crate::template;
+use crate::template::{self, IncludeError};
 use serde_json::{Value, json};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::env;
 use std::fs;
 use std::io::Cursor;
@@ -73,6 +75,11 @@ const TEMPLATE_ATOMS: &[&str] = &[
     "\\$ARGUMENTS",
     "{{123|bad}}",
     "{{args|bad}}",
+    "{{> shared}}",
+    "\\{{> shared}}",
+    "\\\\{{> shared}}",
+    "{{> }}",
+    "{{> ../bad}}",
     "{{lower}}",
     "{{ spaced }}",
     "{{#each items}}",
@@ -328,6 +335,9 @@ fn fuzz_jsonrpc_framing_and_malformed_input_recovery() {
         "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"prompts/list\",\"params\":{\"tag\":\"bad tag\"}}",
         "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"prompt_diff\",\"arguments\":{\"name\":\"probe\",\"context\":-1}}}",
         "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"prompt_diff\",\"arguments\":{\"name\":\"probe\",\"revision\":\"../evil\"}}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"rename_prompt\",\"arguments\":{\"from\":\"probe\",\"to\":\"dest\",\"overwrite\":\"yes\"}}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"copy_prompt\",\"arguments\":{\"from\":\"probe\",\"to\":\"../bad\"}}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"prompt_inspect\",\"arguments\":{\"name\":123}}}",
         "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"prompts/get\",\"params\":{\"name\":\"missing\",\"arguments\":{\"A\":123}}}",
         "not json 🦀 漢字 \t \u{0000}",
         "   ",
@@ -373,13 +383,16 @@ fn fuzz_jsonrpc_framing_and_malformed_input_recovery() {
             let id = next_valid_id;
             next_valid_id += 1;
             expected_valid_ids.push(id);
-            let req = match step % 4 {
+            let req = match step % 5 {
                 0 => json!({"jsonrpc":"2.0","id":id,"method":"ping"}),
                 1 => {
                     json!({"jsonrpc":"2.0","id":id,"method":"tools/call","params":{"name":"expand_prompt","arguments":{"name":"probe","arguments":"ITEM=ok"}}})
                 }
                 2 => {
                     json!({"jsonrpc":"2.0","id":id,"method":"tools/call","params":{"name":"prompt_diff","arguments":{"name":"probe"}}})
+                }
+                3 => {
+                    json!({"jsonrpc":"2.0","id":id,"method":"tools/call","params":{"name":"prompt_inspect","arguments":{"name":"probe"}}})
                 }
                 _ => {
                     json!({"jsonrpc":"2.0","id":id,"method":"prompts/list","params":{"tag":"rust","limit":5}})
@@ -636,5 +649,252 @@ fn fuzz_diff_myers_reconstruction_and_symmetry_invariants() {
                 assert_eq!(seen_new, expected_new, "hunk new count mismatch: {header}");
             }
         }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum GraphExpectation {
+    Cycle,
+    MaxDepth,
+    Ok,
+}
+
+fn oracle_graph_outcome(
+    edges: &[Vec<usize>],
+    node: usize,
+    depth: usize,
+    max_depth: usize,
+    stack: &mut Vec<usize>,
+) -> GraphExpectation {
+    for &next in &edges[node] {
+        if stack.contains(&next) {
+            return GraphExpectation::Cycle;
+        }
+        if depth >= max_depth {
+            return GraphExpectation::MaxDepth;
+        }
+        stack.push(next);
+        let outcome = oracle_graph_outcome(edges, next, depth + 1, max_depth, stack);
+        stack.pop();
+        if outcome != GraphExpectation::Ok {
+            return outcome;
+        }
+    }
+    GraphExpectation::Ok
+}
+
+#[test]
+fn fuzz_prompt_include_graphs_cycles_depth_and_single_pass_invariants() {
+    let mut rng = Rng::new(0x4a5b_6c7d_8e9f_0123);
+    let node_names = ["n0", "n1", "n2", "n3", "n4", "n5", "n6"];
+
+    for _ in 0..500 {
+        let count = rng.range(5) + 2; // 2..=6 nodes
+        let max_depth = rng.range(4) + 1; // 1..=4
+        let mut edges = vec![Vec::new(); count];
+        let mut bodies: HashMap<String, String> = HashMap::new();
+
+        for (idx, edge_list) in edges.iter_mut().enumerate() {
+            let out_degree = rng.range(3); // 0..=2 outgoing includes
+            let mut body = format!("[{idx}:{{{{ARG|ok}}}}]");
+            for _ in 0..out_degree {
+                let target = rng.range(count);
+                edge_list.push(target);
+                body.push_str(&format!("{{{{> {}}}}}", node_names[target]));
+            }
+            if rng.range(3) == 0 {
+                // Escaped include must never affect graph reachability or cycles.
+                body.push_str(&format!(r"\{{{{> {}}}}}", node_names[idx]));
+            }
+            bodies.insert(node_names[idx].to_string(), body);
+        }
+
+        let mut stack = vec![0usize];
+        let expected = oracle_graph_outcome(&edges, 0, 0, max_depth, &mut stack);
+        let loader = |name: &str| {
+            bodies
+                .get(name)
+                .cloned()
+                .ok_or_else(|| format!("missing '{name}'"))
+        };
+
+        let result = template::expand_with_includes(
+            Some(node_names[0]),
+            &bodies[node_names[0]],
+            "",
+            &HashMap::from([("ARG".to_string(), "{{> n0}}".to_string())]),
+            max_depth,
+            loader,
+        );
+
+        match (expected, result) {
+            (GraphExpectation::Cycle, Err(IncludeError::Cycle { chain })) => {
+                assert_eq!(chain.first().map(String::as_str), Some("n0"));
+                let repeated = chain.last().unwrap();
+                assert!(chain[..chain.len() - 1].iter().any(|item| item == repeated));
+            }
+            (
+                GraphExpectation::MaxDepth,
+                Err(IncludeError::MaxDepthExceeded { max_depth: d, .. }),
+            ) => {
+                assert_eq!(d, max_depth);
+            }
+            (GraphExpectation::Ok, Ok(expansion)) => {
+                assert!(expansion.unresolved.is_empty());
+                assert!(expansion.text.contains("{{> n0}}"));
+            }
+            (exp, got) => {
+                panic!(
+                    "graph mismatch: expected {exp:?}, got {got:?} for edges={edges:?}, max_depth={max_depth}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn fuzz_rename_copy_and_inspect_state_machine_invariants() {
+    let store = FuzzStore::new();
+    let mut rng = Rng::new(0x900d_f00d_cafe_4321);
+    let names = ["alpha", "beta", "gamma", "delta", "epsilon"];
+    let tag_sets: &[&[&str]] = &[&[], &["rust"], &["rust", "security"], &["ops", "docs"]];
+    let body_templates = [
+        "Check {{FILE}} and $1.",
+        "Deploy {{env|staging}} with {{FOCUS=safety}} ($1 $2).",
+        "Compose {{> alpha}} with {{NOTES?}} and $ARGUMENTS.",
+        "Plain prompt body without variables.",
+    ];
+
+    let mut oracle: HashMap<String, String> = HashMap::new();
+
+    for step in 0..300 {
+        let op = rng.range(6);
+        let src = (*rng.pick(&names)).to_string();
+        let dst = (*rng.pick(&names)).to_string();
+
+        match op {
+            0 | 1 => {
+                // Save with optional tags/description.
+                let tags: Vec<String> = rng
+                    .pick(tag_sets)
+                    .iter()
+                    .map(|t| (*t).to_string())
+                    .collect();
+                let body = format!("{} (step {step})", rng.pick(&body_templates));
+                let meta = PromptMetadata {
+                    tags,
+                    description: if step % 3 == 0 {
+                        Some(format!("Summary {step}"))
+                    } else {
+                        None
+                    },
+                };
+                let formatted = store::format_document(&body, &meta).unwrap();
+                store.0.set_with_metadata(&src, &body, &meta, None).unwrap();
+                oracle.insert(src, formatted);
+            }
+            2 => {
+                // Copy with random force flag.
+                let force = rng.range(2) == 0;
+                let res = store.0.copy(&src, &dst, force);
+                if src == dst || !oracle.contains_key(&src) || (!force && oracle.contains_key(&dst))
+                {
+                    assert!(res.is_err(), "expected copy({src}, {dst}, {force}) to fail");
+                } else {
+                    let outcome = res.unwrap();
+                    assert_eq!(outcome.overwritten, oracle.contains_key(&dst));
+                    let content = oracle[&src].clone();
+                    oracle.insert(dst.clone(), content);
+                }
+            }
+            3 => {
+                // Rename with random force flag.
+                let force = rng.range(2) == 0;
+                let res = store.0.rename(&src, &dst, force);
+                if src == dst || !oracle.contains_key(&src) || (!force && oracle.contains_key(&dst))
+                {
+                    assert!(
+                        res.is_err(),
+                        "expected rename({src}, {dst}, {force}) to fail"
+                    );
+                } else {
+                    let outcome = res.unwrap();
+                    assert_eq!(outcome.overwritten, oracle.contains_key(&dst));
+                    let content = oracle.remove(&src).unwrap();
+                    oracle.insert(dst.clone(), content);
+                }
+            }
+            4 => {
+                // Delete existing or missing prompt.
+                let res = store.0.delete(&src);
+                if oracle.remove(&src).is_some() {
+                    assert!(res.is_ok());
+                } else {
+                    assert!(res.is_err());
+                }
+            }
+            _ => {
+                // Inspect every live prompt and verify exact structural invariants.
+                for (name, expected_raw) in &oracle {
+                    let actual_raw = store.0.get(name).unwrap();
+                    assert_eq!(&actual_raw, expected_raw);
+                    let report = inspect::inspect_prompt(&store.0, name).unwrap();
+                    let parsed = store::parse_document(expected_raw);
+                    assert_eq!(report.name, *name);
+                    assert_eq!(report.version, store::version(expected_raw));
+                    assert_eq!(report.tags, parsed.metadata.tags);
+                    assert_eq!(report.description, parsed.metadata.description);
+                    assert_eq!(
+                        report.backup_history_count,
+                        store.0.history(name, None).unwrap().len()
+                    );
+                    assert!(report.positional_arg_count <= 9);
+                    let expected_defaults: BTreeMap<String, String> = report
+                        .named_variables
+                        .iter()
+                        .filter_map(|v| v.default.as_ref().map(|d| (v.name.clone(), d.clone())))
+                        .collect();
+                    assert_eq!(report.defaults, expected_defaults);
+                }
+            }
+        }
+    }
+
+    // Final exact equivalence check between store and oracle.
+    let listed: HashSet<String> = store
+        .0
+        .list()
+        .unwrap()
+        .into_iter()
+        .map(|s| s.name)
+        .collect();
+    let expected_names: HashSet<String> = oracle.keys().cloned().collect();
+    assert_eq!(listed, expected_names);
+}
+
+#[test]
+fn fuzz_completions_shell_parser_and_determinism() {
+    let mut rng = Rng::new(0x0102_0304_0506_0708);
+    let fragments = [
+        "bash", "zsh", "fish", "sh", " ", "\t", "-", "🦀", "BASH", "x", "",
+    ];
+
+    for _ in 0..300 {
+        let len = rng.range(4) + 1;
+        let mut raw = String::new();
+        for _ in 0..len {
+            raw.push_str(rng.pick(&fragments));
+        }
+        let expected_ok = matches!(
+            raw.trim().to_ascii_lowercase().as_str(),
+            "bash" | "zsh" | "fish"
+        );
+        assert_eq!(Shell::parse(&raw).is_ok(), expected_ok, "raw={raw:?}");
+    }
+
+    for shell in [Shell::Bash, Shell::Zsh, Shell::Fish] {
+        let script = completions::generate(shell);
+        assert_eq!(script, completions::generate(shell));
+        assert!(!script.contains('\u{2014}'));
     }
 }
