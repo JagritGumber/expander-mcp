@@ -1,3 +1,4 @@
+use crate::store::write_atomic;
 use serde::Serialize;
 use serde_json::{Value, json};
 use std::env;
@@ -25,10 +26,11 @@ Use the `xp` skill to interpret and execute this command: `$ARGUMENTS`
 "#;
 
 const XP_SKILL_0_2: &str = include_str!("legacy/xp-skill-0.2.0.md");
+const XP_SKILL_0_3: &str = include_str!("legacy/xp-skill-0.3.0.md");
 
 // Every adapter text an earlier release installed. Setup replaces these silently and
 // refuses to touch anything else, so a missing entry turns an upgrade into a conflict.
-const XP_SKILL_PREVIOUS: &[&str] = &[LEGACY_CODEX_SKILL, XP_SKILL_0_2];
+const XP_SKILL_PREVIOUS: &[&str] = &[LEGACY_CODEX_SKILL, XP_SKILL_0_2, XP_SKILL_0_3];
 const CODEX_PROMPT_PREVIOUS: &[&str] = &[LEGACY_CODEX_PROMPT, CODEX_PROMPT_0_2];
 
 const LEGACY_CODEX_PROMPT: &str = r#"---
@@ -173,7 +175,8 @@ fn parse_options(arguments: &[String]) -> Result<SetupOptions, String> {
     };
     let mut index = 0;
     while index < arguments.len() {
-        match arguments[index].as_str() {
+        let current = arguments[index].as_str();
+        match current {
             "--force" | "--replace" => options.force = true,
             "--dry-run" => options.dry_run = true,
             "--json" => options.json = true,
@@ -181,21 +184,39 @@ fn parse_options(arguments: &[String]) -> Result<SetupOptions, String> {
                 index += 1;
                 let client = arguments
                     .get(index)
+                    .map(String::as_str)
                     .ok_or("--client requires a client name")?;
-                if client == "all" {
-                    options.clients = KNOWN_CLIENTS
-                        .iter()
-                        .map(|value| (*value).to_string())
-                        .collect();
-                } else if !options.clients.contains(client) {
-                    options.clients.push(client.clone());
+                push_client(&mut options.clients, client)?;
+            }
+            value => {
+                if let Some(client) = value
+                    .strip_prefix("--client=")
+                    .or_else(|| value.strip_prefix("--harness="))
+                {
+                    push_client(&mut options.clients, client)?;
+                } else {
+                    return Err(format!("unknown setup option '{value}'"));
                 }
             }
-            value => return Err(format!("unknown setup option '{value}'")),
         }
         index += 1;
     }
     Ok(options)
+}
+
+fn push_client(clients: &mut Vec<String>, client: &str) -> Result<(), String> {
+    if client.is_empty() || client.starts_with('-') {
+        return Err("--client requires a client name".into());
+    }
+    if client == "all" {
+        *clients = KNOWN_CLIENTS
+            .iter()
+            .map(|value| (*value).to_string())
+            .collect();
+    } else if !clients.iter().any(|existing| existing == client) {
+        clients.push(client.to_string());
+    }
+    Ok(())
 }
 
 fn client_spec(client: &str, executable: &str) -> ClientSpec {
@@ -271,9 +292,9 @@ fn configure_cli_client(spec: ClientSpec, options: &SetupOptions, explicit: bool
     }
 
     let inspection = run_command(&spec.binary, &spec.inspect);
-    let exists = inspection
-        .as_ref()
-        .is_ok_and(|output| output.status.success() && output_text(output).contains("expander"));
+    let exists = inspection.as_ref().is_ok_and(|output| {
+        output.status.success() && contains_server_name(&output_text(output), "expander")
+    });
     if exists && !options.force {
         return SetupResult {
             target: spec.id.clone(),
@@ -293,7 +314,10 @@ fn configure_cli_client(spec: ClientSpec, options: &SetupOptions, explicit: bool
     }
 
     match run_command(&spec.binary, &spec.inspect) {
-        Ok(output) if output.status.success() && output_text(&output).contains("expander") => {
+        Ok(output)
+            if output.status.success()
+                && contains_server_name(&output_text(&output), "expander") =>
+        {
             SetupResult {
                 target: spec.id.clone(),
                 status: "installed",
@@ -449,6 +473,14 @@ fn install_file(
     managed_previous: &[&str],
     options: &SetupOptions,
 ) -> Result<SetupResult, String> {
+    if path.is_symlink() {
+        return Ok(SetupResult {
+            target: format!("{target}:{}", path.display()),
+            status: "failed",
+            detail: "refusing to overwrite a symbolic link".into(),
+            command: None,
+        });
+    }
     let existed = path.exists();
     if existed {
         let existing = fs::read_to_string(path)
@@ -478,13 +510,7 @@ fn install_file(
             command: None,
         });
     }
-    let parent = path
-        .parent()
-        .ok_or_else(|| format!("invalid adapter path: {}", path.display()))?;
-    fs::create_dir_all(parent)
-        .map_err(|error| format!("could not create {}: {error}", parent.display()))?;
-    fs::write(path, content)
-        .map_err(|error| format!("could not write {}: {error}", path.display()))?;
+    write_atomic(path, content.as_bytes())?;
     Ok(SetupResult {
         target: format!("{target}:{}", path.display()),
         status: if existed { "replaced" } else { "installed" },
@@ -494,39 +520,50 @@ fn install_file(
 }
 
 fn write_json_atomically(path: &Path, document: &Value) -> Result<(), String> {
-    let parent = path
-        .parent()
-        .ok_or_else(|| format!("invalid config path: {}", path.display()))?;
-    fs::create_dir_all(parent)
-        .map_err(|error| format!("could not create {}: {error}", parent.display()))?;
-    let temporary = path.with_extension(format!("json.{}.tmp", std::process::id()));
+    if path.is_symlink() {
+        return Err(format!(
+            "refusing to overwrite symbolic link {}",
+            path.display()
+        ));
+    }
     let data = serde_json::to_string_pretty(document)
         .map_err(|error| format!("could not encode Cursor configuration: {error}"))?;
-    fs::write(&temporary, format!("{data}\n"))
-        .map_err(|error| format!("could not write {}: {error}", temporary.display()))?;
     if path.exists() {
-        fs::copy(path, path.with_extension("json.bak"))
-            .map_err(|error| format!("could not back up {}: {error}", path.display()))?;
-    }
-    if let Err(first_error) = fs::rename(&temporary, path) {
-        if path.exists() {
-            fs::remove_file(path)
-                .map_err(|error| format!("could not replace {}: {error}", path.display()))?;
-            fs::rename(&temporary, path).map_err(|error| {
-                format!(
-                    "could not install {} after rename failed ({first_error}): {error}",
-                    path.display()
-                )
-            })?;
-        } else {
-            let _ = fs::remove_file(&temporary);
+        let backup = path.with_extension("json.bak");
+        if backup.is_symlink() {
             return Err(format!(
-                "could not install {}: {first_error}",
-                path.display()
+                "refusing to overwrite symbolic link backup {}",
+                backup.display()
             ));
         }
+        let existing = fs::read(path)
+            .map_err(|error| format!("could not back up {}: {error}", path.display()))?;
+        write_atomic(&backup, &existing)
+            .map_err(|error| format!("could not back up {}: {error}", path.display()))?;
     }
-    Ok(())
+    write_atomic(path, format!("{data}\n").as_bytes())
+}
+
+/// Checks whether `name` appears in command output as a standalone server token
+/// rather than a substring of another identifier such as `my-expander`.
+fn contains_server_name(output: &str, name: &str) -> bool {
+    let bytes = output.as_bytes();
+    let mut offset = 0;
+    while let Some(found) = output[offset..].find(name) {
+        let start = offset + found;
+        let end = start + name.len();
+        let before_ok = start == 0 || !is_server_name_byte(bytes[start - 1]);
+        let after_ok = end == bytes.len() || !is_server_name_byte(bytes[end]);
+        if before_ok && after_ok {
+            return true;
+        }
+        offset = start + name.len();
+    }
+    false
+}
+
+fn is_server_name_byte(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_')
 }
 
 fn emit_results(results: &[SetupResult], json_output: bool) -> Result<(), String> {
@@ -619,20 +656,42 @@ fn home_directory() -> Result<PathBuf, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static TEST_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+    struct TestDir(PathBuf);
+
+    impl TestDir {
+        fn new() -> Self {
+            let seq = TEST_COUNTER.fetch_add(1, Ordering::Relaxed);
+            let dir = env::temp_dir().join(format!(
+                "expander-mcp-setup-test-{}-{seq}",
+                std::process::id()
+            ));
+            fs::create_dir_all(&dir).unwrap();
+            Self(dir)
+        }
+    }
+
+    impl Drop for TestDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
 
     #[test]
     fn upgrades_adapters_installed_by_earlier_releases_but_not_user_edits() {
-        let dir = env::temp_dir().join(format!("expander-mcp-skill-test-{}", std::process::id()));
+        let dir = TestDir::new();
         let options = SetupOptions {
             force: false,
             dry_run: false,
             json: false,
             clients: Vec::new(),
         };
-        fs::create_dir_all(&dir).unwrap();
 
         let adapters = [
-            ("SKILL.md", XP_SKILL, XP_SKILL_PREVIOUS, XP_SKILL_0_2),
+            ("SKILL.md", XP_SKILL, XP_SKILL_PREVIOUS, XP_SKILL_0_3),
             (
                 "xp.md",
                 CODEX_PROMPT,
@@ -640,38 +699,70 @@ mod tests {
                 CODEX_PROMPT_0_2,
             ),
         ];
-        for (file, current, previous, shipped_in_0_2) in adapters {
-            let path = dir.join(file);
-            for old in previous.iter().chain([&shipped_in_0_2]) {
+        for (file, current, previous, shipped_previous) in adapters {
+            let path = dir.0.join(file);
+            for old in previous.iter().chain([&shipped_previous]) {
                 fs::write(&path, old).unwrap();
                 let result = install_file("adapter", &path, current, previous, &options).unwrap();
                 assert_eq!(result.status, "replaced", "{file}");
                 assert_eq!(fs::read_to_string(&path).unwrap(), current);
             }
 
+            // Re-running with matching content is a no-op.
+            let unchanged = install_file("adapter", &path, current, previous, &options).unwrap();
+            assert_eq!(unchanged.status, "unchanged", "{file}");
+
+            // User edits are preserved unless --force is passed.
             fs::write(&path, "my own notes").unwrap();
             let result = install_file("adapter", &path, current, previous, &options).unwrap();
             assert_eq!(result.status, "failed", "{file}");
+
+            let force_options = SetupOptions {
+                force: true,
+                dry_run: false,
+                json: false,
+                clients: Vec::new(),
+            };
+            let forced = install_file("adapter", &path, current, previous, &force_options).unwrap();
+            assert_eq!(forced.status, "replaced", "{file}");
+            assert_eq!(fs::read_to_string(&path).unwrap(), current);
         }
-        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
-    fn accepts_repeatable_and_generic_client_targets() {
+    fn accepts_repeatable_equals_and_generic_client_targets() {
         let arguments = strings(&[
             "--client",
             "pi",
-            "--harness",
-            "my-agent",
+            "--harness=my-agent",
+            "--client=pi",
             "--dry-run",
             "--json",
+            "--replace",
         ]);
         let options = parse_options(&arguments).unwrap();
 
         assert_eq!(options.clients, ["pi", "my-agent"]);
         assert!(options.dry_run);
         assert!(options.json);
-        assert!(!options.force);
+        assert!(options.force);
+
+        let all = parse_options(&strings(&["--client", "all"])).unwrap();
+        assert_eq!(all.clients.len(), KNOWN_CLIENTS.len());
+    }
+
+    #[test]
+    fn rejects_missing_empty_or_flag_client_names() {
+        for bad in [
+            strings(&["--client"]),
+            strings(&["--client", "--dry-run"]),
+            strings(&["--client", ""]),
+            strings(&["--client="]),
+            strings(&["--harness=--json"]),
+            strings(&["--unknown"]),
+        ] {
+            assert!(parse_options(&bad).is_err(), "expected error for {:?}", bad);
+        }
     }
 
     #[test]
@@ -683,5 +774,61 @@ mod tests {
             strings(&["mcp", "add", "expander", "--", "/opt/expander-mcp", "serve"])
         );
         assert_eq!(spec.inspect, strings(&["mcp", "list"]));
+    }
+
+    #[test]
+    fn matches_server_name_on_token_boundaries_only() {
+        assert!(contains_server_name("expander: connected", "expander"));
+        assert!(contains_server_name("  expander (stdio)", "expander"));
+        assert!(contains_server_name("server \"expander\" ok", "expander"));
+        assert!(contains_server_name("my-expander\nexpander\n", "expander"));
+        assert!(!contains_server_name("my-expander: connected", "expander"));
+        assert!(!contains_server_name("expander-other (stdio)", "expander"));
+        assert!(!contains_server_name("expander_v2", "expander"));
+    }
+
+    #[test]
+    fn writes_json_atomically_and_backs_up_existing_file() {
+        let dir = TestDir::new();
+        let path = dir.0.join(".cursor/mcp.json");
+
+        let first = json!({"mcpServers": {"other": {"command": "other"}}});
+        write_json_atomically(&path, &first).unwrap();
+        assert!(!path.with_extension("json.bak").exists());
+
+        let second = json!({
+            "mcpServers": {
+                "other": {"command": "other"},
+                "expander": {"command": "/opt/expander-mcp", "args": ["serve"]}
+            }
+        });
+        write_json_atomically(&path, &second).unwrap();
+        assert_eq!(
+            serde_json::from_str::<Value>(&fs::read_to_string(&path).unwrap()).unwrap(),
+            second
+        );
+        assert_eq!(
+            serde_json::from_str::<Value>(
+                &fs::read_to_string(path.with_extension("json.bak")).unwrap()
+            )
+            .unwrap(),
+            first
+        );
+    }
+
+    #[test]
+    fn dry_run_plans_without_writing_adapter_file() {
+        let dir = TestDir::new();
+        let path = dir.0.join("nested/SKILL.md");
+        let options = SetupOptions {
+            force: false,
+            dry_run: true,
+            json: false,
+            clients: Vec::new(),
+        };
+        let result =
+            install_file("xp-skill", &path, XP_SKILL, XP_SKILL_PREVIOUS, &options).unwrap();
+        assert_eq!(result.status, "planned");
+        assert!(!path.exists());
     }
 }

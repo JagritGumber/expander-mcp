@@ -32,7 +32,7 @@ The words `set`, `list`, `show`, `edit`, and `delete` are commands, not prompt n
 - Any of them can end with `: hint`, such as `{{FILE: the file or diff to review}}`. Defaults are literal text and cannot contain `:`.
 - Other double-brace text, such as `{{ title }}`, `{{color: "red"}}`, or a lowercase `{{name}}`, is left as written.
 - `$1` through `$9`, `$ARGUMENTS`, and `{{args}}` take positional arguments.
-- Pass named values as `NAME=value`; a value cannot contain spaces.
+- Pass named values as `NAME=value` (wrap values containing spaces in quotes, such as `NAME="value with spaces"`).
 
 If required arguments are missing, show these usage forms:
 
