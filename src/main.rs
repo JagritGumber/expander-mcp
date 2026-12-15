@@ -3,6 +3,7 @@ mod diff;
 mod doctor;
 #[cfg(test)]
 mod fuzz_tests;
+mod inspect;
 mod mcp;
 mod setup;
 mod store;
@@ -45,6 +46,7 @@ fn run() -> Result<(), String> {
         "set" => cli_set(&rest),
         "get" | "expand" => cli_get(&rest),
         "show" => cli_show(&rest),
+        "inspect" => cli_inspect(&rest),
         "list" | "ls" => cli_list(&rest),
         "rename" | "mv" => cli_rename(&rest),
         "copy" | "cp" | "clone" => cli_copy(&rest),
@@ -251,6 +253,41 @@ fn cli_show(args: &[String]) -> Result<(), String> {
         for issue in issues {
             println!("  {}: {}", issue.token, issue.message);
         }
+    }
+    Ok(())
+}
+
+fn cli_inspect(args: &[String]) -> Result<(), String> {
+    let mut name: Option<&str> = None;
+    let mut as_json = false;
+    for arg in args {
+        match arg.as_str() {
+            "--json" => as_json = true,
+            value if value.starts_with('-') => {
+                return Err(format!("unknown argument '{value}' for inspect"));
+            }
+            value => {
+                if name.is_some() {
+                    return Err("usage: expander-mcp inspect <name> [--json]".into());
+                }
+                name = Some(value);
+            }
+        }
+    }
+    let Some(name) = name else {
+        return Err("usage: expander-mcp inspect <name> [--json]".into());
+    };
+
+    let store = PromptStore::from_environment()?;
+    let report = inspect::inspect_prompt(&store, name)?;
+    if as_json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&report)
+                .map_err(|error| format!("could not encode inspect output: {error}"))?
+        );
+    } else {
+        print!("{}", inspect::format_human(&report));
     }
     Ok(())
 }
@@ -875,6 +912,7 @@ fn print_help() {
            expander-mcp set <name> <prompt>   Save or replace a prompt\n\
            expander-mcp get <name> [args]     Print an expanded prompt\n\
            expander-mcp show <name>           Print a prompt's template, tags, and blanks\n\
+           expander-mcp inspect <name>        Inspect template variables, includes, and history\n\
            expander-mcp list [options]        List, filter, or paginate saved prompts\n\
            expander-mcp rename <from> <to>    Atomically rename a prompt and its history\n\
            expander-mcp copy <from> <to>      Atomically copy a prompt to a new name\n\

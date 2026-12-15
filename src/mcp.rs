@@ -1,4 +1,5 @@
 use crate::diff;
+use crate::inspect;
 use crate::store::{self, ListQuery, PromptMetadata, PromptStore};
 use crate::template::{self, Placeholder};
 use serde_json::{Value, json};
@@ -251,6 +252,14 @@ fn tools() -> Vec<Value> {
                 "context":{"type":"integer","minimum":0,"description":"Number of unchanged context lines around each change (default 3)."}
             },"required":["name"],"additionalProperties":false}
         }),
+        json!({
+            "name":"prompt_inspect",
+            "title":"Inspect prompt",
+            "description":"Inspect a saved prompt's template metadata and structure, reporting positional argument count, named variables, defaults, tags, includes, backup history count, and warnings.",
+            "inputSchema":{"type":"object","properties":{
+                "name":{"type":"string","description":"Saved prompt name"}
+            },"required":["name"],"additionalProperties":false}
+        }),
     ]
 }
 
@@ -468,6 +477,13 @@ fn execute_tool(store: &PromptStore, params: &Value) -> Result<(Value, Option<St
             let value = serde_json::to_value(&result)
                 .map_err(|error| format!("could not encode diff result: {error}"))?;
             Ok((value, Some(text)))
+        }
+        "prompt_inspect" => {
+            let prompt_name = required_string(&arguments, "name")?;
+            let report = inspect::inspect_prompt(store, prompt_name)?;
+            let value = serde_json::to_value(&report)
+                .map_err(|error| format!("could not encode inspect result: {error}"))?;
+            Ok((value, None))
         }
         _ => Err(format!("unknown tool '{name}'")),
     }
@@ -1134,7 +1150,7 @@ mod tests {
         assert_eq!(lines[2]["id"], 2);
         assert_eq!(lines[2]["result"], json!({}));
         assert_eq!(lines[3]["id"], 3);
-        assert_eq!(lines[3]["result"]["tools"].as_array().unwrap().len(), 10);
+        assert_eq!(lines[3]["result"]["tools"].as_array().unwrap().len(), 11);
         assert_eq!(lines[4]["id"], 4);
         assert_eq!(lines[4]["result"]["structuredContent"]["saved"], true);
         assert_eq!(lines[5]["id"], 5);
@@ -1644,5 +1660,58 @@ mod tests {
         assert_eq!(sc["moved_history_revisions"], 1);
         assert!(!store.exists("origin").unwrap());
         assert_eq!(store.get("clone").unwrap(), "Inspect {{FILE}} thoroughly.");
+    }
+
+    #[test]
+    fn prompt_inspect_tool_reports_template_structure_includes_and_history_count() {
+        let store = store();
+        save(&store, "header", "Target {{env|staging}} ($2)");
+        call(
+            &store,
+            "tools/call",
+            json!({
+                "name":"set_prompt",
+                "arguments":{
+                    "name":"audit",
+                    "prompt":"v1 {{FILE}}",
+                    "tags":["rust","security"],
+                    "description":"Audit checklist"
+                }
+            }),
+        );
+        call(
+            &store,
+            "tools/call",
+            json!({
+                "name":"set_prompt",
+                "arguments":{
+                    "name":"audit",
+                    "prompt":"{{> header}}\nCheck {{FILE}} and $1.",
+                    "tags":["rust","security"],
+                    "description":"Audit checklist"
+                }
+            }),
+        );
+
+        let result = call(
+            &store,
+            "tools/call",
+            json!({"name":"prompt_inspect","arguments":{"name":"audit"}}),
+        );
+        let sc = &result["structuredContent"];
+        assert_eq!(sc["name"], "audit");
+        assert_eq!(sc["positional_arg_count"], 2);
+        assert_eq!(sc["tags"], json!(["rust", "security"]));
+        assert_eq!(sc["includes"], json!(["header"]));
+        assert_eq!(sc["defaults"], json!({"env": "staging"}));
+        assert_eq!(sc["backup_history_count"], 1);
+        assert_eq!(sc["named_variables"].as_array().unwrap().len(), 2);
+
+        let missing = call(
+            &store,
+            "tools/call",
+            json!({"name":"prompt_inspect","arguments":{"name":"missing"}}),
+        );
+        assert_eq!(missing["isError"], true);
     }
 }
