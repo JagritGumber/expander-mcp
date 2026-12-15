@@ -690,3 +690,53 @@ fn cli_export_and_import_bundle_with_dry_run_and_conflict_modes() {
         );
     }
 }
+
+#[test]
+fn mcp_stdio_recovers_from_malformed_jsonrpc_and_utf8_stress_storm() {
+    let env = TempDir::new();
+
+    let lines = [
+        "",
+        "   \r",
+        "{truncated",
+        "[]",
+        "null",
+        "{\"jsonrpc\":\"1.0\",\"id\":1,\"method\":\"ping\"}",
+        "{\"jsonrpc\":\"2.0\",\"id\":true,\"method\":\"ping\"}",
+        "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"ping\",\"params\":[]}",
+        "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}",
+        "🦀 漢字 {{not json}}",
+        r#"{"jsonrpc":"2.0","id":10,"method":"tools/call","params":{"name":"set_prompt","arguments":{"name":"utf8-check","prompt":"Check {{TARGET: 🦀 target}} with {{NOTE=\"a\"}}."}}}"#,
+        r#"{"jsonrpc":"2.0","id":11,"method":"tools/call","params":{"name":"expand_prompt","arguments":{"name":"utf8-check","arguments":"TARGET=\"漢字 \\\"🦀\\\" \\\\ ok\""}}}"#,
+        r#"{"jsonrpc":"2.0","id":12,"method":"ping"}"#,
+    ];
+    let payload = lines.join("\n") + "\n";
+
+    let output = env.run(&["serve"], Some(&payload));
+    assert!(
+        output.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let responses: Vec<Value> = String::from_utf8(output.stdout)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+
+    // 7 error frames + 3 valid requests (2 blank lines and 1 notification emit nothing).
+    assert_eq!(responses.len(), 10);
+    for response in &responses {
+        assert_eq!(response["jsonrpc"], "2.0");
+    }
+    assert_eq!(responses[7]["id"], 10);
+    assert_eq!(responses[7]["result"]["structuredContent"]["saved"], true);
+    assert_eq!(responses[8]["id"], 11);
+    assert_eq!(
+        responses[8]["result"]["content"][0]["text"],
+        "Check 漢字 \"🦀\" \\ ok with \"a\"."
+    );
+    assert_eq!(responses[9]["id"], 12);
+    assert_eq!(responses[9]["result"], json!({}));
+}

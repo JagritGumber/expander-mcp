@@ -1,4 +1,6 @@
 mod bundle;
+#[cfg(test)]
+mod fuzz_tests;
 mod mcp;
 mod setup;
 mod store;
