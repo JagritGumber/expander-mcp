@@ -59,7 +59,7 @@ Expander is also a standard Agent Skill, so [skills.sh](https://skills.sh) can i
 npx skills add JagritGumber/expander-mcp --skill xp --global
 ```
 
-This interactively detects and selects installed harnesses. MCP and Agent Skills solve different layers: the skill teaches the agent what `xp` means, while the MCP registration provides the seven local tools.
+This interactively detects and selects installed harnesses. MCP and Agent Skills solve different layers: the skill teaches the agent what `xp` means, while the MCP registration provides the eight local tools.
 
 ## Use
 
@@ -78,63 +78,96 @@ Invocation syntax is owned by each harness, not MCP. Codex uses the modern `$xp`
 
 ### Arguments and templates
 
-Saved prompts can use these placeholders:
+Saved prompts can mix positional and named placeholders in a single pass:
 
 - `$ARGUMENTS` or `{{args}}`: all invocation arguments
 - `$1` through `$9`: whitespace-separated positional arguments (multi-digit tokens such as `$100` stay untouched)
-- `{{NAME}}`: a required blank, filled by a `NAME=value` argument
-- `{{NAME?}}`: an optional blank
-- `{{NAME=default}}`: a blank with a default, used everywhere `NAME` appears
+- `{{name}}`: a named variable substituted when `name=value` is passed (or filled by a matching `{{name|default}}` elsewhere in the prompt)
+- `{{name|default}}`: a named variable with a literal pipe default (works for any ASCII identifier such as `{{env|staging}}` or `{{url|http://localhost:8080}}`, and can contain `:`, `=`, or additional `|`)
+- `{{NAME}}`: a required UPPER_SNAKE_CASE blank, filled by a `NAME=value` argument
+- `{{NAME?}}`: an optional UPPER_SNAKE_CASE blank
+- `{{NAME=default}}`: an UPPER_SNAKE_CASE blank with a default, optionally followed by `: hint`
 
-Blank names are UPPER_SNAKE_CASE. Add `: hint` to any blank to say what belongs there. Defaults are literal text and cannot contain `:`. Wrap `NAME=value` values containing spaces in quotes (for example `FILE="src/my file.rs"` or `FOCUS='error handling'`). Other double-brace text, such as `{{ title }}`, `{{color: "red"}}`, or a lowercase `{{name}}`, is left as written, so code and template examples in your prompts are safe.
+Add `: hint` to UPPER_SNAKE_CASE blanks to explain what belongs there (for `=` defaults, defaults are literal text and cannot contain `:`). Wrap `name=value` values containing spaces in quotes (for example `FILE="src/my file.rs"` or `focus='error handling'`).
+
+Escape any template token with a leading backslash to emit it literally: `\{{name|default}}`, `\{{FILE}}`, `\{{args}}`, `\$1`, and `\$ARGUMENTS` are not expanded or treated as placeholders. An even run of backslashes (such as `\\{{env|staging}}` or `\\$1`) emits literal backslashes and still expands the token; backslashes not before a template token stay untouched. Other double-brace text, such as `{{ title }}`, `{{color: "red"}}`, or an unsupplied lowercase `{{name}}` without a pipe default, stays untouched so code and template examples remain safe.
 
 ```text
-/xp set focused-review Review {{FILE: the file or diff to review}} with emphasis on {{FOCUS=security}}. {{NOTES?}}
-/xp focused-review FILE=src/auth.rs FOCUS=performance
+/xp set focused-review Review {{FILE: the file or diff to review}} for {{focus|security}} at {{env|staging}}. {{NOTES?}}
+/xp focused-review FILE=src/auth.rs focus=performance env=production
 /xp focused-review
 ```
 
 You can leave blanks empty. `expand_prompt` lists them under `unresolved` and keeps them in the text as written. The agent fills each required blank from the conversation, such as the file you just edited or the current diff. It says which value it used in one line, then carries on. It asks only when the context doesn't make the value clear. It fills optional blanks only when the answer is obvious.
 
-`/xp show <name>` prints a prompt's template, its blanks, and the positional forms it accepts. `/xp edit <name> <change>` rewrites a saved prompt in place, keeping the blanks the change doesn't mention. An edit is refused if the prompt changed after the agent read it. Every replace or delete keeps the latest previous text as `.<name>.md.bak` and appends a versioned snapshot under `.history/<name>/`, so `/xp history <name>` and `/xp restore <name> [revision]` can inspect and roll back earlier revisions safely.
+`/xp show <name>` prints a prompt's template, tags, blanks, positional forms, and any template validation warnings (such as conflicting defaults or reserved `args` modifiers). `/xp edit <name> <change>` rewrites a saved prompt in place, keeping the blanks the change doesn't mention. An edit is refused if the prompt changed after the agent read it. Every replace or delete keeps the latest previous text as `.<name>.md.bak` and appends a versioned snapshot under `.history/<name>/`, so `/xp history <name>`, `expander-mcp diff <name>`, and `/xp restore <name> [revision]` can inspect, compare, and roll back earlier revisions safely.
+
+### Tags and metadata
+
+Prompts can carry optional YAML-style frontmatter for `tags` and a single-line `description`:
+
+```markdown
+---
+description: Strict Rust security checklist
+tags: [rust, security]
+---
+Review {{FILE}} for memory safety and injection bugs.
+```
+
+Existing plain `.md` prompt files require no migration and keep working as before. Frontmatter is stripped automatically during expansion (`get`, `expand_prompt`, and `prompts/get`), while tags are normalized to lowercase, sorted, and deduplicated deterministically.
 
 ## Terminal CLI
 
 The same library is available without an agent:
 
 ```sh
-expander-mcp set review-prompt "Review this change carefully."
+expander-mcp set review-prompt --tag rust --tag security "Review this change carefully."
 expander-mcp list
 expander-mcp get review-prompt
 expander-mcp show review-prompt
 expander-mcp history review-prompt
+expander-mcp diff review-prompt
 expander-mcp restore review-prompt
+expander-mcp doctor
 expander-mcp delete review-prompt
 expander-mcp path
 ```
 
-Filter and paginate large prompt libraries deterministically:
+Filter by prefix, tags (repeatable with AND matching), or substring query and paginate deterministically:
 
 ```sh
+expander-mcp list --tag rust --tag security --json
 expander-mcp list --prefix code- --query security --limit 20 --json
 expander-mcp list --prefix code- --limit 20 --cursor after:code-20 --json
 ```
 
-Inspect backup revisions and restore with optimistic locking:
+Inspect backup revisions, diff current text against any saved revision (or between two revisions), and restore with optimistic locking:
 
 ```sh
 expander-mcp history review-prompt --limit 10 --json
+expander-mcp diff review-prompt
+expander-mcp diff review-prompt 000001-0123456789abcdef --context 2
+expander-mcp diff review-prompt --revision 000001-0123456789abcdef --against 000002-fedcba9876543210 --json
 expander-mcp restore review-prompt --revision 000001-0123456789abcdef --expected-version <current-version>
 ```
 
-Export and import portable JSON prompt bundles (with `--dry-run` previews and `--on-conflict skip|overwrite|fail`, defaulting to `fail`):
+Export and import portable JSON prompt bundles (with `--tag` filtering, `--dry-run` previews, and `--on-conflict skip|overwrite|fail`, defaulting to `fail`):
 
 ```sh
 expander-mcp export --output prompts-bundle.json
-expander-mcp export --prefix code- --query rust > code-prompts.json
+expander-mcp export --prefix code- --tag rust --query security > code-prompts.json
 expander-mcp import prompts-bundle.json --dry-run --on-conflict skip
 expander-mcp import prompts-bundle.json --on-conflict overwrite --json
 ```
+
+Run read-only diagnostics to check prompt storage health, corrupt or non-UTF-8 prompt and backup files, symlink safety, template warnings, and detected MCP client config validity (Cursor, Claude Code, Gemini CLI, OpenCode, Codex, and `xp` skill adapters):
+
+```sh
+expander-mcp doctor
+expander-mcp doctor --json
+```
+
+`expander-mcp doctor` never creates or modifies files and exits non-zero if any error is found.
 
 Pipe multiline prompts into `set`:
 
@@ -146,15 +179,16 @@ Prompts live in `$XDG_DATA_HOME/expander-mcp/prompts` or `~/.local/share/expande
 
 ## MCP tools
 
-- `set_prompt(name, prompt, expected_version?)`: the save fails if `expected_version` no longer matches
-- `expand_prompt(name, arguments?)`: returns the expanded `prompt` and any `unresolved` blanks
-- `get_prompt(name)`: returns the raw template, its `placeholders`, its `positional` forms, and its `version`
-- `list_prompts(prefix?, query?, cursor?, limit?)`: returns filtered, sorted `prompts`, `total`, and `nextCursor` when more pages exist
+- `set_prompt(name, prompt, tags?, description?, expected_version?)`: saves a prompt with optional frontmatter metadata; fails if `expected_version` no longer matches
+- `expand_prompt(name, arguments?)`: strips frontmatter, expands placeholders, and returns `prompt` plus any `unresolved` blanks
+- `get_prompt(name)`: returns the template body, `tags`, optional `description`, `placeholders`, `positional` forms, `version`, and any template `warnings`
+- `list_prompts(prefix?, query?, tag?, tags?, cursor?, limit?)`: returns filtered, sorted `prompts` (with `tags` when present), `total`, and `nextCursor` when more pages exist
 - `prompt_history(name, limit?)`: returns `current_version` and backup `revisions` ordered newest first
+- `prompt_diff(name, revision?, against?, context?)`: compares a saved backup revision against the current prompt (or another revision), returning a unified diff and line change stats
 - `prompt_restore(name, revision?, expected_version?)`: restores the latest backup or a specific revision ID or version hash, failing if `expected_version` no longer matches
 - `delete_prompt(name)`: deletes a prompt after saving a backup snapshot
 
-The server also implements MCP `prompts/list` and `prompts/get`, so clients with native prompt browsing can discover saved prompts directly. `prompts/list` supports `cursor`, `limit`, `prefix`, and `query` parameters and emits `nextCursor` when additional pages remain. Each named blank appears as its own prompt argument, after the positional `arguments` entry when the prompt uses `$1`-style forms. None is marked required, so a field you leave empty is passed to the agent to fill in, and a value written as `NAME=value` goes to that blank whichever field it is in.
+The server also implements MCP `prompts/list` and `prompts/get`, so clients with native prompt browsing can discover saved prompts directly. `prompts/list` supports `cursor`, `limit`, `prefix`, `query`, `tag`, and `tags` parameters, includes `tags` on tagged prompts, and emits `nextCursor` when additional pages remain. Each named blank or pipe-default parameter appears as its own prompt argument, after the positional `arguments` entry when the prompt uses `$1`-style forms. None is marked required, so a field you leave empty is passed to the agent to fill in, and a value written as `NAME=value` goes to that blank whichever field it is in.
 
 ### Manual client configuration
 
