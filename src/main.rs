@@ -1,4 +1,5 @@
 mod bundle;
+mod completions;
 mod diff;
 mod doctor;
 #[cfg(test)]
@@ -54,6 +55,7 @@ fn run() -> Result<(), String> {
         "diff" => cli_diff(&rest),
         "restore" => cli_restore(&rest),
         "doctor" => cli_doctor(&rest),
+        "completions" => cli_completions(&rest),
         "export" => cli_export(&rest),
         "import" => cli_import(&rest),
         "delete" | "remove" | "rm" => cli_delete(&rest),
@@ -861,6 +863,15 @@ fn cli_doctor(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+fn cli_completions(args: &[String]) -> Result<(), String> {
+    let [shell_arg] = args else {
+        return Err("usage: expander-mcp completions <bash|zsh|fish>".into());
+    };
+    let shell = completions::Shell::parse(shell_arg)?;
+    print!("{}", completions::generate(shell));
+    Ok(())
+}
+
 fn push_tag_values(tags: &mut Vec<String>, raw: &str) -> Result<(), String> {
     for part in raw.split(',') {
         tags.push(store::normalize_tag(part)?);
@@ -922,6 +933,7 @@ fn print_help() {
            expander-mcp export [options]      Export prompts as a JSON bundle\n\
            expander-mcp import [path] [opts]  Import prompts from a JSON bundle\n\
            expander-mcp doctor [--json]       Run read-only storage and client diagnostics\n\
+           expander-mcp completions <shell>   Generate shell completions (bash, zsh, fish)\n\
            expander-mcp delete <name>         Delete a prompt\n\
            expander-mcp path                  Print the prompt directory\n\
            expander-mcp serve                 Run the stdio MCP server\n\n\
