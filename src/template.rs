@@ -743,7 +743,7 @@ impl Blanks {
 ///
 /// An odd run escapes the following token prefix; an even run emits half as many literal
 /// backslashes and lets the following token expand normally.
-fn scan_escape_run(rest: &str) -> Option<(usize, &str, &str)> {
+pub(crate) fn scan_escape_run(rest: &str) -> Option<(usize, &str, &str)> {
     let slash_count = rest.bytes().take_while(|&b| b == b'\\').count();
     if slash_count == 0 {
         return None;
@@ -769,7 +769,7 @@ fn scan_escape_run(rest: &str) -> Option<(usize, &str, &str)> {
     }
 }
 
-fn is_reserved_args_modifier(inner: &str) -> bool {
+pub(crate) fn is_reserved_args_modifier(inner: &str) -> bool {
     matches!(
         inner
             .strip_prefix("args")
@@ -892,7 +892,7 @@ fn scan_quoted(input: &str, quote: char) -> Option<(String, &str)> {
 /// Splits `{{inner}}rest` into `inner` and `rest`. The search stops at a newline, at the next
 /// `{{`, or after `MAX_BRACES` bytes, so no part of the prompt is scanned more than a bounded
 /// number of times.
-fn braces(text: &str) -> Option<(&str, &str)> {
+pub(crate) fn braces(text: &str) -> Option<(&str, &str)> {
     let body = text.strip_prefix("{{")?;
     let bytes = body.as_bytes();
     for index in 0..bytes.len().min(MAX_BRACES) {
@@ -905,7 +905,7 @@ fn braces(text: &str) -> Option<(&str, &str)> {
     None
 }
 
-fn parse(inner: &str) -> Option<Placeholder> {
+pub(crate) fn parse(inner: &str) -> Option<Placeholder> {
     if let Some((raw_name, default)) = inner.split_once('|') {
         if is_valid_param_name(raw_name) {
             return Some(Placeholder {
@@ -939,7 +939,7 @@ fn parse(inner: &str) -> Option<Placeholder> {
 }
 
 /// UPPER_SNAKE_CASE, which keeps code such as JSX, Jinja, or Vue templates out of reach.
-fn is_blank_name(name: &str) -> bool {
+pub(crate) fn is_blank_name(name: &str) -> bool {
     if name.len() > MAX_PARAM_NAME_LEN {
         return false;
     }

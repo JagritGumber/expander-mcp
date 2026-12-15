@@ -168,6 +168,23 @@ const COMMANDS: &[CommandSpec] = &[
         flags: &[FLAG_JSON],
     },
     CommandSpec {
+        name: "lint",
+        aliases: &[],
+        description: "Lint prompts for include, placeholder, tag, and default issues",
+        completes_prompt_names: true,
+        positional_choices: &[],
+        flags: &[
+            FlagSpec {
+                long: "--strict",
+                short: None,
+                takes_value: false,
+                description: "Fail on lint warnings as well as errors",
+                choices: &[],
+            },
+            FLAG_JSON,
+        ],
+    },
+    CommandSpec {
         name: "list",
         aliases: &["ls"],
         description: "List, filter, or paginate saved prompts",

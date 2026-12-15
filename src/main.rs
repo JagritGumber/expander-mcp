@@ -5,6 +5,7 @@ mod doctor;
 #[cfg(test)]
 mod fuzz_tests;
 mod inspect;
+mod lint;
 mod mcp;
 mod setup;
 mod store;
@@ -48,6 +49,7 @@ fn run() -> Result<(), String> {
         "get" | "expand" => cli_get(&rest),
         "show" => cli_show(&rest),
         "inspect" => cli_inspect(&rest),
+        "lint" => cli_lint(&rest),
         "list" | "ls" => cli_list(&rest),
         "rename" | "mv" => cli_rename(&rest),
         "copy" | "cp" | "clone" => cli_copy(&rest),
@@ -290,6 +292,50 @@ fn cli_inspect(args: &[String]) -> Result<(), String> {
         );
     } else {
         print!("{}", inspect::format_human(&report));
+    }
+    Ok(())
+}
+
+fn cli_lint(args: &[String]) -> Result<(), String> {
+    let mut name: Option<&str> = None;
+    let mut as_json = false;
+    let mut strict = false;
+    for arg in args {
+        match arg.as_str() {
+            "--json" => as_json = true,
+            "--strict" => strict = true,
+            value if value.starts_with('-') => {
+                return Err(format!("unknown argument '{value}' for lint"));
+            }
+            value => {
+                if name.is_some() {
+                    return Err("usage: expander-mcp lint [<name>] [--strict] [--json]".into());
+                }
+                name = Some(value);
+            }
+        }
+    }
+
+    let store = PromptStore::from_environment()?;
+    let report = lint::lint_store(&store, name)?;
+    if as_json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&report)
+                .map_err(|error| format!("could not encode lint report: {error}"))?
+        );
+    } else {
+        print!("{}", lint::format_human(&report));
+    }
+
+    if report.summary.errors > 0 {
+        return Err(format!("lint found {} error(s)", report.summary.errors));
+    }
+    if strict && report.summary.warnings > 0 {
+        return Err(format!(
+            "lint found {} warning(s) under --strict",
+            report.summary.warnings
+        ));
     }
     Ok(())
 }
@@ -924,6 +970,7 @@ fn print_help() {
            expander-mcp get <name> [args]     Print an expanded prompt\n\
            expander-mcp show <name>           Print a prompt's template, tags, and blanks\n\
            expander-mcp inspect <name>        Inspect template variables, includes, and history\n\
+           expander-mcp lint [name] [opts]    Lint prompts for include, placeholder, and tag issues\n\
            expander-mcp list [options]        List, filter, or paginate saved prompts\n\
            expander-mcp rename <from> <to>    Atomically rename a prompt and its history\n\
            expander-mcp copy <from> <to>      Atomically copy a prompt to a new name\n\

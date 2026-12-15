@@ -1,5 +1,6 @@
 use crate::diff;
 use crate::inspect;
+use crate::lint;
 use crate::store::{self, ListQuery, PromptMetadata, PromptStore};
 use crate::template::{self, Placeholder};
 use serde_json::{Value, json};
@@ -260,6 +261,14 @@ fn tools() -> Vec<Value> {
                 "name":{"type":"string","description":"Saved prompt name"}
             },"required":["name"],"additionalProperties":false}
         }),
+        json!({
+            "name":"prompt_lint",
+            "title":"Lint prompts",
+            "description":"Run static linting across one saved prompt or the entire prompt library, checking dangling includes, include cycles, malformed placeholders, duplicate or empty tags, and unused default overrides.",
+            "inputSchema":{"type":"object","properties":{
+                "name":{"type":"string","description":"Optional saved prompt name; omit to lint all saved prompts"}
+            },"additionalProperties":false}
+        }),
     ]
 }
 
@@ -483,6 +492,13 @@ fn execute_tool(store: &PromptStore, params: &Value) -> Result<(Value, Option<St
             let report = inspect::inspect_prompt(store, prompt_name)?;
             let value = serde_json::to_value(&report)
                 .map_err(|error| format!("could not encode inspect result: {error}"))?;
+            Ok((value, None))
+        }
+        "prompt_lint" => {
+            let prompt_name = optional_non_empty_string(&arguments, "name")?;
+            let report = lint::lint_store(store, prompt_name)?;
+            let value = serde_json::to_value(&report)
+                .map_err(|error| format!("could not encode lint report: {error}"))?;
             Ok((value, None))
         }
         _ => Err(format!("unknown tool '{name}'")),
@@ -1150,7 +1166,7 @@ mod tests {
         assert_eq!(lines[2]["id"], 2);
         assert_eq!(lines[2]["result"], json!({}));
         assert_eq!(lines[3]["id"], 3);
-        assert_eq!(lines[3]["result"]["tools"].as_array().unwrap().len(), 11);
+        assert_eq!(lines[3]["result"]["tools"].as_array().unwrap().len(), 12);
         assert_eq!(lines[4]["id"], 4);
         assert_eq!(lines[4]["result"]["structuredContent"]["saved"], true);
         assert_eq!(lines[5]["id"], 5);
@@ -1713,5 +1729,54 @@ mod tests {
             json!({"name":"prompt_inspect","arguments":{"name":"missing"}}),
         );
         assert_eq!(missing["isError"], true);
+    }
+
+    #[test]
+    fn prompt_lint_tool_reports_diagnostics_and_validates_inputs() {
+        let store = store();
+        save(&store, "clean", "Review {{FILE}} for {{FOCUS=security}}.");
+        save(
+            &store,
+            "broken",
+            "---\ntags: [rust, RUST, ]\n---\n{{> missing}} {{env|dev}} {{env|prod}} {{args|x}}",
+        );
+
+        let all = call(
+            &store,
+            "tools/call",
+            json!({"name":"prompt_lint","arguments":{}}),
+        );
+        let sc = &all["structuredContent"];
+        assert_eq!(sc["summary"]["prompts_checked"], 2);
+        assert_eq!(sc["summary"]["passed"], false);
+        let codes: Vec<&str> = sc["diagnostics"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|d| d["code"].as_str().unwrap())
+            .collect();
+        assert!(codes.contains(&"dangling_include"));
+        assert!(codes.contains(&"malformed_placeholder"));
+        assert!(codes.contains(&"duplicate_tag"));
+        assert!(codes.contains(&"empty_tag"));
+        assert!(codes.contains(&"unused_default_override"));
+
+        let single_clean = call(
+            &store,
+            "tools/call",
+            json!({"name":"prompt_lint","arguments":{"name":"clean"}}),
+        );
+        assert_eq!(single_clean["structuredContent"]["summary"]["passed"], true);
+        assert_eq!(
+            single_clean["structuredContent"]["summary"]["prompts_checked"],
+            1
+        );
+
+        let bad_name = call(
+            &store,
+            "tools/call",
+            json!({"name":"prompt_lint","arguments":{"name":""}}),
+        );
+        assert_eq!(bad_name["isError"], true);
     }
 }
