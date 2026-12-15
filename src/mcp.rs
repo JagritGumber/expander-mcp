@@ -1,4 +1,4 @@
-use crate::store::{self, ListQuery, PromptStore};
+use crate::store::{self, ListQuery, PromptMetadata, PromptStore};
 use crate::template::{self, Placeholder};
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
@@ -157,6 +157,8 @@ fn tools() -> Vec<Value> {
             "inputSchema":{"type":"object","properties":{
                 "name":{"type":"string","description":"Short prompt name, such as review-prompt"},
                 "prompt":{"type":"string","description":"The complete prompt text to save"},
+                "tags":{"type":"array","items":{"type":"string"},"description":"Optional list of tags stored in prompt frontmatter"},
+                "description":{"type":"string","description":"Optional single-line summary description stored in prompt frontmatter"},
                 "expected_version":{"type":"string","description":"The version returned by get_prompt. The save fails if the prompt changed since then."}
             },"required":["name","prompt"],"additionalProperties":false}
         }),
@@ -180,10 +182,12 @@ fn tools() -> Vec<Value> {
         json!({
             "name":"list_prompts",
             "title":"List prompts",
-            "description":"List locally saved prompt names and short previews, with optional prefix/query filtering and cursor pagination.",
+            "description":"List locally saved prompt names and short previews, with optional prefix, tag, and query filtering and cursor pagination.",
             "inputSchema":{"type":"object","properties":{
                 "prefix":{"type":"string","description":"Optional prompt name prefix filter"},
-                "query":{"type":"string","description":"Optional case-insensitive substring matched against prompt names and contents"},
+                "query":{"type":"string","description":"Optional case-insensitive substring matched against prompt names, tags, and contents"},
+                "tag":{"type":"string","description":"Optional single tag filter"},
+                "tags":{"type":"array","items":{"type":"string"},"description":"Optional list of tags; prompts must match every listed tag"},
                 "cursor":{"type":"string","description":"Optional pagination cursor returned as nextCursor by a previous call"},
                 "limit":{"type":"integer","minimum":1,"description":"Optional maximum number of prompts to return per page"}
             },"additionalProperties":false}
@@ -246,17 +250,45 @@ fn execute_tool(store: &PromptStore, params: &Value) -> Result<(Value, Option<St
             let prompt_name = required_string(&arguments, "name")?;
             let prompt = required_string(&arguments, "prompt")?;
             let expected = optional_non_empty_string(&arguments, "expected_version")?;
-            store.set_checked(prompt_name, prompt, expected)?;
-            Ok((
-                json!({"name":prompt_name,"saved":true,"version":store::version(prompt)}),
-                None,
-            ))
+            let tags_arg = optional_string_array(&arguments, "tags")?;
+            let description_arg = optional_string(&arguments, "description")?;
+
+            let (saved_version, saved_tags) = if tags_arg.is_some() || description_arg.is_some() {
+                let parsed = store::parse_document(prompt);
+                let normalized_tags = match tags_arg {
+                    Some(raw_tags) => store::normalize_tags(raw_tags)?,
+                    None => parsed.metadata.tags,
+                };
+                let metadata = PromptMetadata {
+                    tags: normalized_tags.clone(),
+                    description: description_arg
+                        .map(str::to_string)
+                        .or(parsed.metadata.description),
+                };
+                let ver =
+                    store.set_with_metadata(prompt_name, &parsed.body, &metadata, expected)?;
+                (ver, normalized_tags)
+            } else {
+                store.set_checked(prompt_name, prompt, expected)?;
+                let parsed = store::parse_document(prompt);
+                (store::version(prompt), parsed.metadata.tags)
+            };
+
+            let mut payload = json!({
+                "name": prompt_name,
+                "saved": true,
+                "version": saved_version
+            });
+            if !saved_tags.is_empty() {
+                payload["tags"] = json!(saved_tags);
+            }
+            Ok((payload, None))
         }
         "expand_prompt" => {
             let prompt_name = required_string(&arguments, "name")?;
             let values = optional_string(&arguments, "arguments")?.unwrap_or_default();
-            let prompt = store.get(prompt_name)?;
-            let expansion = template::expand(&prompt, values);
+            let doc = store.get_document(prompt_name)?;
+            let expansion = template::expand(&doc.body, values);
             let text = expansion.text.clone() + &unresolved_note(&expansion.unresolved);
             Ok((
                 json!({"name":prompt_name,"prompt":expansion.text,"unresolved":expansion.unresolved}),
@@ -265,15 +297,21 @@ fn execute_tool(store: &PromptStore, params: &Value) -> Result<(Value, Option<St
         }
         "get_prompt" => {
             let prompt_name = required_string(&arguments, "name")?;
-            let prompt = store.get(prompt_name)?;
-            let warnings = template::validate_template(&prompt);
+            let doc = store.get_document(prompt_name)?;
+            let warnings = template::validate_template(&doc.body);
             let mut payload = json!({
                 "name": prompt_name,
-                "prompt": prompt,
-                "placeholders": template::placeholders(&prompt),
-                "positional": template::positional(&prompt),
-                "version": store::version(&prompt)
+                "prompt": doc.body,
+                "placeholders": template::placeholders(&doc.body),
+                "positional": template::positional(&doc.body),
+                "version": store::version(&doc.raw)
             });
+            if !doc.metadata.tags.is_empty() {
+                payload["tags"] = json!(doc.metadata.tags);
+            }
+            if let Some(description) = doc.metadata.description {
+                payload["description"] = json!(description);
+            }
             if !warnings.is_empty() {
                 payload["warnings"] = json!(warnings);
             }
@@ -282,12 +320,13 @@ fn execute_tool(store: &PromptStore, params: &Value) -> Result<(Value, Option<St
         "list_prompts" => {
             let prefix = optional_string(&arguments, "prefix")?;
             let query = optional_string(&arguments, "query")?;
+            let tags = optional_tag_filters(&arguments)?;
             let cursor = optional_non_empty_string(&arguments, "cursor")?;
             let limit = optional_positive_usize(&arguments, "limit")?;
             let page = store.list_page(&ListQuery {
                 prefix,
                 query,
-                tags: &[],
+                tags: &tags,
                 cursor,
                 limit,
             })?;
@@ -426,12 +465,13 @@ fn prompt_arguments(prompt: &str) -> Vec<Value> {
 fn list_mcp_prompts(store: &PromptStore, params: &Value) -> Result<Value, String> {
     let prefix = optional_string(params, "prefix")?;
     let query = optional_string(params, "query")?;
+    let tags = optional_tag_filters(params)?;
     let cursor = optional_non_empty_string(params, "cursor")?;
     let limit = optional_positive_usize(params, "limit")?;
     let page = store.list_page(&ListQuery {
         prefix,
         query,
-        tags: &[],
+        tags: &tags,
         cursor,
         limit,
     })?;
@@ -439,13 +479,21 @@ fn list_mcp_prompts(store: &PromptStore, params: &Value) -> Result<Value, String
         .entries
         .into_iter()
         .map(|entry| {
-            let content = entry.content.as_deref().unwrap_or_default();
-            json!({
+            let content = entry
+                .body
+                .as_deref()
+                .or(entry.content.as_deref())
+                .unwrap_or_default();
+            let mut item = json!({
                 "name": entry.summary.name,
                 "title": entry.summary.name,
                 "description": entry.summary.description,
                 "arguments": prompt_arguments(content)
-            })
+            });
+            if !entry.summary.tags.is_empty() {
+                item["tags"] = json!(entry.summary.tags);
+            }
+            item
         })
         .collect();
     let mut payload = json!({"prompts": prompts});
@@ -471,7 +519,8 @@ fn get_mcp_prompt(store: &PromptStore, params: &Value) -> Result<Value, String> 
             .as_str()
             .ok_or_else(|| "argument 'arguments' must be a string".to_string())?,
     };
-    let prompt = store.get(name)?;
+    let doc = store.get_document(name)?;
+    let prompt = doc.body;
     let blanks: HashSet<String> = template::placeholders(&prompt)
         .into_iter()
         .map(|blank| blank.name)
@@ -532,6 +581,36 @@ fn optional_non_empty_string<'a>(value: &'a Value, key: &str) -> Result<Option<&
         Some("") => Err(format!("'{key}' must be a non-empty string")),
         Some(text) => Ok(Some(text)),
     }
+}
+
+fn optional_string_array(value: &Value, key: &str) -> Result<Option<Vec<String>>, String> {
+    match value.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(field) => {
+            let Some(items) = field.as_array() else {
+                return Err(format!("'{key}' must be an array of strings"));
+            };
+            let mut out = Vec::with_capacity(items.len());
+            for item in items {
+                let Some(text) = item.as_str() else {
+                    return Err(format!("'{key}' must contain only strings"));
+                };
+                out.push(text.to_string());
+            }
+            Ok(Some(out))
+        }
+    }
+}
+
+fn optional_tag_filters(value: &Value) -> Result<Vec<String>, String> {
+    let mut raw = Vec::new();
+    if let Some(single) = optional_non_empty_string(value, "tag")? {
+        raw.push(single.to_string());
+    }
+    if let Some(many) = optional_string_array(value, "tags")? {
+        raw.extend(many);
+    }
+    store::normalize_tags(raw)
 }
 
 fn optional_positive_usize(value: &Value, key: &str) -> Result<Option<usize>, String> {
@@ -1141,5 +1220,118 @@ mod tests {
             json!({"name":"list_prompts","arguments":{"limit":0}}),
         );
         assert_eq!(bad_tool["isError"], true);
+    }
+
+    #[test]
+    fn mcp_tags_metadata_and_deterministic_tag_filtering() {
+        let store = store();
+        let saved = call(
+            &store,
+            "tools/call",
+            json!({
+                "name":"set_prompt",
+                "arguments":{
+                    "name":"rust-sec",
+                    "prompt":"Audit {{file|src/lib.rs}} for {{focus|safety}}.",
+                    "tags":["Security","rust","RUST"],
+                    "description":"Rust security review"
+                }
+            }),
+        );
+        let sc = &saved["structuredContent"];
+        assert_eq!(sc["saved"], true);
+        assert_eq!(sc["tags"], json!(["rust", "security"]));
+        let ver = sc["version"].as_str().unwrap().to_string();
+
+        call(
+            &store,
+            "tools/call",
+            json!({
+                "name":"set_prompt",
+                "arguments":{
+                    "name":"rust-perf",
+                    "prompt":"Profile {{target|main}}.",
+                    "tags":["rust","perf"]
+                }
+            }),
+        );
+        save(&store, "plain-note", "Plain untagged prompt.");
+
+        // get_prompt strips frontmatter from prompt body, returns tags/description, and version matches.
+        let shown = call(
+            &store,
+            "tools/call",
+            json!({"name":"get_prompt","arguments":{"name":"rust-sec"}}),
+        );
+        let shown_sc = &shown["structuredContent"];
+        assert_eq!(
+            shown_sc["prompt"],
+            "Audit {{file|src/lib.rs}} for {{focus|safety}}."
+        );
+        assert_eq!(shown_sc["tags"], json!(["rust", "security"]));
+        assert_eq!(shown_sc["description"], "Rust security review");
+        assert_eq!(shown_sc["version"], ver);
+
+        // expand_prompt and prompts/get expand clean body without leaking frontmatter.
+        let expanded = call(
+            &store,
+            "tools/call",
+            json!({"name":"expand_prompt","arguments":{"name":"rust-sec","arguments":"focus=memory"}}),
+        );
+        assert_eq!(
+            expanded["content"][0]["text"],
+            "Audit src/lib.rs for memory."
+        );
+        let native_got = call(
+            &store,
+            "prompts/get",
+            json!({"name":"rust-sec","arguments":{"file":"src/auth.rs"}}),
+        );
+        assert_eq!(
+            native_got["messages"][0]["content"]["text"],
+            "Audit src/auth.rs for safety."
+        );
+
+        // prompts/list filters deterministically by tag and tags (AND semantics).
+        let by_single = call(&store, "prompts/list", json!({"tag":"RUST"}));
+        let single_names: Vec<&str> = by_single["prompts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|p| p["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(single_names, vec!["rust-perf", "rust-sec"]);
+        assert_eq!(by_single["prompts"][1]["tags"], json!(["rust", "security"]));
+
+        let by_multi = call(&store, "prompts/list", json!({"tags":["rust","security"]}));
+        assert_eq!(by_multi["prompts"].as_array().unwrap().len(), 1);
+        assert_eq!(by_multi["prompts"][0]["name"], "rust-sec");
+
+        // list_prompts tool also supports tag filtering.
+        let tool_filtered = call(
+            &store,
+            "tools/call",
+            json!({"name":"list_prompts","arguments":{"tag":"perf"}}),
+        );
+        assert_eq!(tool_filtered["structuredContent"]["total"], 1);
+        assert_eq!(
+            tool_filtered["structuredContent"]["prompts"][0]["name"],
+            "rust-perf"
+        );
+
+        // Invalid tag parameters fail cleanly with -32602 / isError.
+        let bad_native = handle_request(
+            &store,
+            &json!({"jsonrpc":"2.0","id":1,"method":"prompts/list","params":{"tags":"not-an-array"}}),
+        )
+        .unwrap();
+        assert_eq!(bad_native["error"]["code"], -32602);
+
+        let bad_tag_val = call(
+            &store,
+            "tools/call",
+            json!({"name":"list_prompts","arguments":{"tag":"bad tag"}}),
+        );
+        assert_eq!(bad_tag_val["isError"], true);
     }
 }
