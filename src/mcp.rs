@@ -202,6 +202,26 @@ fn tools() -> Vec<Value> {
             },"required":["name"],"additionalProperties":false}
         }),
         json!({
+            "name":"rename_prompt",
+            "title":"Rename prompt",
+            "description":"Atomically rename a saved prompt and migrate its backup history. Refuses to overwrite an existing destination unless overwrite is true.",
+            "inputSchema":{"type":"object","properties":{
+                "from":{"type":"string","description":"Current prompt name"},
+                "to":{"type":"string","description":"New prompt name"},
+                "overwrite":{"type":"boolean","description":"Allow replacing an existing destination prompt after backing it up (default false)"}
+            },"required":["from","to"],"additionalProperties":false}
+        }),
+        json!({
+            "name":"copy_prompt",
+            "title":"Copy prompt",
+            "description":"Atomically copy a saved prompt to a new name, preserving its frontmatter metadata. Refuses to overwrite an existing destination unless overwrite is true.",
+            "inputSchema":{"type":"object","properties":{
+                "from":{"type":"string","description":"Source prompt name"},
+                "to":{"type":"string","description":"Destination prompt name"},
+                "overwrite":{"type":"boolean","description":"Allow replacing an existing destination prompt after backing it up (default false)"}
+            },"required":["from","to"],"additionalProperties":false}
+        }),
+        json!({
             "name":"prompt_history",
             "title":"Prompt history",
             "description":"List saved backup revisions for a prompt, ordered newest first.",
@@ -363,6 +383,39 @@ fn execute_tool(store: &PromptStore, params: &Value) -> Result<(Value, Option<St
             let prompt_name = required_string(&arguments, "name")?;
             store.delete(prompt_name)?;
             Ok((json!({"name":prompt_name,"deleted":true}), None))
+        }
+        "rename_prompt" => {
+            let from = required_string(&arguments, "from")?;
+            let to = required_string(&arguments, "to")?;
+            let overwrite = optional_bool(&arguments, "overwrite")?.unwrap_or(false);
+            let outcome = store.rename(from, to, overwrite)?;
+            Ok((
+                json!({
+                    "from": outcome.from,
+                    "to": outcome.to,
+                    "renamed": true,
+                    "version": outcome.version,
+                    "overwritten": outcome.overwritten,
+                    "moved_history_revisions": outcome.moved_history_revisions
+                }),
+                None,
+            ))
+        }
+        "copy_prompt" => {
+            let from = required_string(&arguments, "from")?;
+            let to = required_string(&arguments, "to")?;
+            let overwrite = optional_bool(&arguments, "overwrite")?.unwrap_or(false);
+            let outcome = store.copy(from, to, overwrite)?;
+            Ok((
+                json!({
+                    "from": outcome.from,
+                    "to": outcome.to,
+                    "copied": true,
+                    "version": outcome.version,
+                    "overwritten": outcome.overwritten
+                }),
+                None,
+            ))
         }
         "prompt_history" => {
             let prompt_name = required_string(&arguments, "name")?;
@@ -647,6 +700,16 @@ fn optional_tag_filters(value: &Value) -> Result<Vec<String>, String> {
         raw.extend(many);
     }
     store::normalize_tags(raw)
+}
+
+fn optional_bool(value: &Value, key: &str) -> Result<Option<bool>, String> {
+    match value.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(field) => field
+            .as_bool()
+            .map(Some)
+            .ok_or_else(|| format!("'{key}' must be a boolean")),
+    }
 }
 
 fn optional_usize(value: &Value, key: &str) -> Result<Option<usize>, String> {
@@ -1071,7 +1134,7 @@ mod tests {
         assert_eq!(lines[2]["id"], 2);
         assert_eq!(lines[2]["result"], json!({}));
         assert_eq!(lines[3]["id"], 3);
-        assert_eq!(lines[3]["result"]["tools"].as_array().unwrap().len(), 8);
+        assert_eq!(lines[3]["result"]["tools"].as_array().unwrap().len(), 10);
         assert_eq!(lines[4]["id"], 4);
         assert_eq!(lines[4]["result"]["structuredContent"]["saved"], true);
         assert_eq!(lines[5]["id"], 5);
@@ -1516,5 +1579,70 @@ mod tests {
         )
         .unwrap();
         assert_eq!(cyc_native["error"]["code"], -32602);
+    }
+
+    #[test]
+    fn rename_and_copy_tools_enforce_collisions_overwrite_and_type_validation() {
+        let store = store();
+        call(
+            &store,
+            "tools/call",
+            json!({
+                "name":"set_prompt",
+                "arguments":{
+                    "name":"origin",
+                    "prompt":"Inspect {{FILE}}.",
+                    "tags":["rust"]
+                }
+            }),
+        );
+        save(&store, "origin", "Inspect {{FILE}} thoroughly.");
+
+        // Copy preserves content and leaves origin intact.
+        let copied = call(
+            &store,
+            "tools/call",
+            json!({"name":"copy_prompt","arguments":{"from":"origin","to":"clone"}}),
+        );
+        assert_eq!(copied["structuredContent"]["copied"], true);
+        assert_eq!(copied["structuredContent"]["overwritten"], false);
+        assert_eq!(store.get("clone").unwrap(), "Inspect {{FILE}} thoroughly.");
+        assert!(store.exists("origin").unwrap());
+
+        // Collision fails without overwrite=true.
+        let collide = call(
+            &store,
+            "tools/call",
+            json!({"name":"copy_prompt","arguments":{"from":"origin","to":"clone"}}),
+        );
+        assert_eq!(collide["isError"], true);
+
+        // Non-boolean overwrite fails strictly.
+        let bad_type = call(
+            &store,
+            "tools/call",
+            json!({"name":"rename_prompt","arguments":{"from":"origin","to":"clone","overwrite":"yes"}}),
+        );
+        assert_eq!(bad_type["isError"], true);
+
+        // Rename without overwrite fails on existing destination; with overwrite succeeds and migrates history.
+        let rename_collide = call(
+            &store,
+            "tools/call",
+            json!({"name":"rename_prompt","arguments":{"from":"origin","to":"clone"}}),
+        );
+        assert_eq!(rename_collide["isError"], true);
+
+        let renamed = call(
+            &store,
+            "tools/call",
+            json!({"name":"rename_prompt","arguments":{"from":"origin","to":"clone","overwrite":true}}),
+        );
+        let sc = &renamed["structuredContent"];
+        assert_eq!(sc["renamed"], true);
+        assert_eq!(sc["overwritten"], true);
+        assert_eq!(sc["moved_history_revisions"], 1);
+        assert!(!store.exists("origin").unwrap());
+        assert_eq!(store.get("clone").unwrap(), "Inspect {{FILE}} thoroughly.");
     }
 }

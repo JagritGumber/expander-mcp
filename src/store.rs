@@ -98,6 +98,23 @@ pub struct PromptDiff {
     pub unified: String,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct RenameOutcome {
+    pub from: String,
+    pub to: String,
+    pub version: String,
+    pub overwritten: bool,
+    pub moved_history_revisions: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct CopyOutcome {
+    pub from: String,
+    pub to: String,
+    pub version: String,
+    pub overwritten: bool,
+}
+
 #[derive(Debug, Clone)]
 struct RevisionCandidate {
     info: PromptRevision,
@@ -438,6 +455,256 @@ impl PromptStore {
         })
     }
 
+    /// Atomically copies prompt `from` to `to`, preserving frontmatter metadata and leaving
+    /// `from` untouched. Refuses symlinks and refuses overwriting an existing `to` unless `force`
+    /// is true (in which case the overwritten prompt is backed up first).
+    pub fn copy(&self, from: &str, to: &str, force: bool) -> Result<CopyOutcome, String> {
+        validate_name(from)?;
+        validate_name(to)?;
+        if from == to {
+            return Err(format!(
+                "source and destination prompt names must differ ('{from}')"
+            ));
+        }
+
+        let source_path = self.path_for(from);
+        let dest_path = self.path_for(to);
+        ensure_not_symlink(&source_path, &format!("prompt '{from}'"))?;
+        ensure_not_symlink(&dest_path, &format!("prompt '{to}'"))?;
+        ensure_not_symlink(
+            &self.backup_path_for(to),
+            &format!("backup for prompt '{to}'"),
+        )?;
+
+        let content = self.get(from)?;
+        if content.trim().is_empty() {
+            return Err(format!("prompt '{from}' is empty"));
+        }
+
+        let dest_exists = inspect_regular_file(&dest_path, &format!("prompt '{to}'"))?;
+        if dest_exists && !force {
+            return Err(format!("prompt '{to}' already exists"));
+        }
+
+        fs::create_dir_all(&self.root)
+            .map_err(|error| format!("could not create {}: {error}", self.root.display()))?;
+
+        if force {
+            if dest_exists {
+                ensure_not_symlink(&dest_path, &format!("prompt '{to}'"))?;
+                let existing = fs::read(&dest_path).map_err(|error| {
+                    format!("could not back up {}: {error}", dest_path.display())
+                })?;
+                self.record_backup(to, &existing)?;
+            }
+            ensure_not_symlink(&dest_path, &format!("prompt '{to}'"))?;
+            write_atomic(&dest_path, content.as_bytes())?;
+        } else {
+            match write_atomic_create_new(&dest_path, content.as_bytes()) {
+                Ok(()) => {}
+                Err(CreateNewError::AlreadyExists) => {
+                    return Err(format!("prompt '{to}' already exists"));
+                }
+                Err(CreateNewError::Io(message)) => return Err(message),
+            }
+        }
+
+        Ok(CopyOutcome {
+            from: from.to_string(),
+            to: to.to_string(),
+            version: version(&content),
+            overwritten: dest_exists,
+        })
+    }
+
+    /// Atomically renames prompt `from` to `to`, migrating backup history and refusing symlinks
+    /// or collisions unless `force` is true (in which case any replaced `to` is backed up first).
+    pub fn rename(&self, from: &str, to: &str, force: bool) -> Result<RenameOutcome, String> {
+        validate_name(from)?;
+        validate_name(to)?;
+        if from == to {
+            return Err(format!(
+                "source and destination prompt names must differ ('{from}')"
+            ));
+        }
+
+        let source_path = self.path_for(from);
+        let dest_path = self.path_for(to);
+        let source_backup = self.backup_path_for(from);
+        let dest_backup = self.backup_path_for(to);
+        let history_root = self.history_root();
+        let source_history_dir = self.history_dir_for(from);
+        let dest_history_dir = self.history_dir_for(to);
+
+        ensure_not_symlink(&source_path, &format!("prompt '{from}'"))?;
+        ensure_not_symlink(&dest_path, &format!("prompt '{to}'"))?;
+        ensure_not_symlink(&source_backup, &format!("backup for prompt '{from}'"))?;
+        ensure_not_symlink(&dest_backup, &format!("backup for prompt '{to}'"))?;
+        ensure_safe_directory(&history_root, "history directory")?;
+        ensure_safe_directory(
+            &source_history_dir,
+            &format!("history directory for prompt '{from}'"),
+        )?;
+        ensure_safe_directory(
+            &dest_history_dir,
+            &format!("history directory for prompt '{to}'"),
+        )?;
+
+        let content = self.get(from)?;
+        if content.trim().is_empty() {
+            return Err(format!("prompt '{from}' is empty"));
+        }
+
+        let dest_exists = inspect_regular_file(&dest_path, &format!("prompt '{to}'"))?;
+        if dest_exists && !force {
+            return Err(format!("prompt '{to}' already exists"));
+        }
+
+        // Pre-validate source history entries for symlinks before mutating anything.
+        if source_history_dir.exists() {
+            let _ = self.read_history_files(from, &source_history_dir)?;
+        }
+        if dest_history_dir.exists() {
+            let _ = self.read_history_files(to, &dest_history_dir)?;
+        }
+
+        fs::create_dir_all(&self.root)
+            .map_err(|error| format!("could not create {}: {error}", self.root.display()))?;
+
+        if force {
+            if dest_exists {
+                ensure_not_symlink(&dest_path, &format!("prompt '{to}'"))?;
+                let existing = fs::read(&dest_path).map_err(|error| {
+                    format!("could not back up {}: {error}", dest_path.display())
+                })?;
+                self.record_backup(to, &existing)?;
+            }
+            ensure_not_symlink(&dest_path, &format!("prompt '{to}'"))?;
+            write_atomic(&dest_path, content.as_bytes())?;
+        } else {
+            match write_atomic_create_new(&dest_path, content.as_bytes()) {
+                Ok(()) => {}
+                Err(CreateNewError::AlreadyExists) => {
+                    return Err(format!("prompt '{to}' already exists"));
+                }
+                Err(CreateNewError::Io(message)) => return Err(message),
+            }
+        }
+
+        if let Err(error) = fs::remove_file(&source_path) {
+            if !dest_exists {
+                let _ = fs::remove_file(&dest_path);
+            }
+            return Err(format!(
+                "could not remove source prompt '{}': {error}",
+                source_path.display()
+            ));
+        }
+
+        let moved_history_revisions = self.migrate_history(from, to, dest_exists)?;
+
+        Ok(RenameOutcome {
+            from: from.to_string(),
+            to: to.to_string(),
+            version: version(&content),
+            overwritten: dest_exists,
+            moved_history_revisions,
+        })
+    }
+
+    fn migrate_history(&self, from: &str, to: &str, dest_existed: bool) -> Result<usize, String> {
+        let source_history_dir = self.history_dir_for(from);
+        let dest_history_dir = self.history_dir_for(to);
+        let source_backup = self.backup_path_for(from);
+        let dest_backup = self.backup_path_for(to);
+
+        let mut moved = 0usize;
+
+        if source_history_dir.exists() {
+            let mut source_files = self.read_history_files(from, &source_history_dir)?;
+            source_files
+                .sort_by(|left, right| left.0.cmp(&right.0).then_with(|| left.1.cmp(&right.1)));
+
+            if !dest_history_dir.exists() {
+                fs::rename(&source_history_dir, &dest_history_dir).map_err(|error| {
+                    format!("could not move history from '{from}' to '{to}': {error}")
+                })?;
+                moved += source_files.len();
+            } else {
+                let existing_dest = self.read_history_files(to, &dest_history_dir)?;
+                let mut next_seq = existing_dest
+                    .iter()
+                    .map(|(seq, _, _)| *seq)
+                    .max()
+                    .unwrap_or(0);
+                for (_, _, old_path) in source_files {
+                    let bytes = fs::read(&old_path).map_err(|error| {
+                        format!("could not read history {}: {error}", old_path.display())
+                    })?;
+                    next_seq = next_seq.saturating_add(1);
+                    let new_path = dest_history_dir
+                        .join(format!("{next_seq:06}-{}.md", version_bytes(&bytes)));
+                    ensure_not_symlink(&new_path, &format!("history revision for prompt '{to}'"))?;
+                    write_atomic(&new_path, &bytes)?;
+                    let _ = fs::remove_file(&old_path);
+                    moved += 1;
+                }
+                let _ = fs::remove_dir(&source_history_dir);
+                self.prune_history(to, &dest_history_dir)?;
+            }
+        }
+
+        if let Ok(meta) = fs::symlink_metadata(&source_backup) {
+            if meta.is_file() {
+                let bytes = fs::read(&source_backup).map_err(|error| {
+                    format!("could not read backup for prompt '{from}': {error}")
+                })?;
+                if !dest_existed && !dest_backup.exists() {
+                    ensure_not_symlink(&dest_backup, &format!("backup for prompt '{to}'"))?;
+                    write_atomic(&dest_backup, &bytes)?;
+                } else {
+                    // Preserve legacy-only backup in destination history if not already captured.
+                    let dest_versions = self.revision_candidates(to)?;
+                    let backup_ver = version_bytes(&bytes);
+                    if !dest_versions
+                        .iter()
+                        .any(|candidate| candidate.info.version == backup_ver)
+                    {
+                        fs::create_dir_all(&dest_history_dir).map_err(|error| {
+                            format!("could not create {}: {error}", dest_history_dir.display())
+                        })?;
+                        let existing_dest = self.read_history_files(to, &dest_history_dir)?;
+                        let next_seq = existing_dest
+                            .iter()
+                            .map(|(seq, _, _)| *seq)
+                            .max()
+                            .unwrap_or(0)
+                            .saturating_add(1);
+                        let new_path =
+                            dest_history_dir.join(format!("{next_seq:06}-{backup_ver}.md"));
+                        write_atomic(&new_path, &bytes)?;
+                        moved += 1;
+                    }
+                }
+                let _ = fs::remove_file(&source_backup);
+            }
+        }
+
+        Ok(moved)
+    }
+
+    fn prune_history(&self, name: &str, prompt_history_dir: &Path) -> Result<(), String> {
+        let mut all_files = self.read_history_files(name, prompt_history_dir)?;
+        if all_files.len() > MAX_HISTORY_REVISIONS {
+            all_files
+                .sort_by(|left, right| right.0.cmp(&left.0).then_with(|| right.1.cmp(&left.1)));
+            for (_, _, old_path) in all_files.into_iter().skip(MAX_HISTORY_REVISIONS) {
+                let _ = fs::remove_file(old_path);
+            }
+        }
+        Ok(())
+    }
+
     /// Lists saved backup revisions for `name`, ordered newest first.
     pub fn history(&self, name: &str, limit: Option<usize>) -> Result<Vec<PromptRevision>, String> {
         validate_name(name)?;
@@ -647,14 +914,7 @@ impl PromptStore {
             .map_err(|error| format!("could not save history for prompt '{name}': {error}"))?;
 
         // Prune oldest revisions beyond MAX_HISTORY_REVISIONS (best-effort under concurrency).
-        let mut all_files = self.read_history_files(name, &prompt_history_dir)?;
-        if all_files.len() > MAX_HISTORY_REVISIONS {
-            all_files
-                .sort_by(|left, right| right.0.cmp(&left.0).then_with(|| right.1.cmp(&left.1)));
-            for (_, _, old_path) in all_files.into_iter().skip(MAX_HISTORY_REVISIONS) {
-                let _ = fs::remove_file(old_path);
-            }
-        }
+        self.prune_history(name, &prompt_history_dir)?;
 
         Ok(())
     }
@@ -765,6 +1025,90 @@ impl PromptStore {
 
     fn history_dir_for(&self, name: &str) -> PathBuf {
         self.history_root().join(name)
+    }
+}
+
+enum CreateNewError {
+    AlreadyExists,
+    Io(String),
+}
+
+fn write_atomic_create_new(destination: &Path, bytes: &[u8]) -> Result<(), CreateNewError> {
+    let parent = match destination.parent() {
+        Some(path) if !path.as_os_str().is_empty() => path,
+        Some(_) => Path::new("."),
+        None => {
+            return Err(CreateNewError::Io(format!(
+                "invalid file path: {}",
+                destination.display()
+            )));
+        }
+    };
+    fs::create_dir_all(parent).map_err(|error| {
+        CreateNewError::Io(format!("could not create {}: {error}", parent.display()))
+    })?;
+
+    let sequence = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let temporary = parent.join(format!(".expander.{}.{sequence}.tmp", std::process::id()));
+
+    let write_result = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&temporary)
+        .and_then(|mut file| {
+            file.write_all(bytes)?;
+            file.sync_all()
+        });
+    if let Err(error) = write_result {
+        let _ = fs::remove_file(&temporary);
+        return Err(CreateNewError::Io(format!(
+            "could not write {}: {error}",
+            temporary.display()
+        )));
+    }
+
+    match fs::hard_link(&temporary, destination) {
+        Ok(()) => {
+            let _ = fs::remove_file(&temporary);
+            Ok(())
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+            let _ = fs::remove_file(&temporary);
+            Err(CreateNewError::AlreadyExists)
+        }
+        Err(_) => {
+            let _ = fs::remove_file(&temporary);
+            OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(destination)
+                .and_then(|mut file| {
+                    file.write_all(bytes)?;
+                    file.sync_all()
+                })
+                .map_err(|error| {
+                    if error.kind() == std::io::ErrorKind::AlreadyExists {
+                        CreateNewError::AlreadyExists
+                    } else {
+                        CreateNewError::Io(format!(
+                            "could not create {}: {error}",
+                            destination.display()
+                        ))
+                    }
+                })
+        }
+    }
+}
+
+fn inspect_regular_file(path: &Path, label: &str) -> Result<bool, String> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            Err(format!("{label} cannot be a symbolic link"))
+        }
+        Ok(meta) if !meta.is_file() => Err(format!("{label} must be a regular file")),
+        Ok(_) => Ok(true),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(format!("could not inspect {}: {error}", path.display())),
     }
 }
 
@@ -1969,5 +2313,144 @@ mod tests {
             .expand_prompt("loop-a", "", &HashMap::new())
             .unwrap_err();
         assert!(err.contains("include cycle detected: loop-a -> loop-b -> loop-a"));
+    }
+
+    #[test]
+    fn copy_preserves_metadata_enforces_collisions_and_backs_up_overwrites() {
+        let test = TestStore::new();
+        let store = &test.store;
+
+        let meta = PromptMetadata {
+            tags: vec!["rust".into(), "security".into()],
+            description: Some("Security audit".into()),
+        };
+        store
+            .set_with_metadata("src-audit", "Audit {{FILE}}.", &meta, None)
+            .unwrap();
+
+        let copied = store.copy("src-audit", "dst-audit", false).unwrap();
+        assert_eq!(copied.from, "src-audit");
+        assert_eq!(copied.to, "dst-audit");
+        assert!(!copied.overwritten);
+        assert_eq!(
+            store.get("dst-audit").unwrap(),
+            store.get("src-audit").unwrap()
+        );
+        let dst_doc = store.get_document("dst-audit").unwrap();
+        assert_eq!(dst_doc.metadata.tags, vec!["rust", "security"]);
+        assert_eq!(
+            dst_doc.metadata.description.as_deref(),
+            Some("Security audit")
+        );
+
+        // Self-copy and collision without force are rejected.
+        assert!(store.copy("src-audit", "src-audit", true).is_err());
+        assert!(
+            store
+                .copy("src-audit", "dst-audit", false)
+                .unwrap_err()
+                .contains("already exists")
+        );
+
+        // Overwriting with force replaces destination and preserves previous destination in history.
+        store.set("dst-audit", "Local custom version.").unwrap();
+        let replaced = store.copy("src-audit", "dst-audit", true).unwrap();
+        assert!(replaced.overwritten);
+        assert_eq!(
+            store.get("dst-audit").unwrap(),
+            store.get("src-audit").unwrap()
+        );
+
+        let restored = store.restore_checked("dst-audit", None, None).unwrap();
+        assert_eq!(restored.version, version("Local custom version."));
+        assert_eq!(store.get("dst-audit").unwrap(), "Local custom version.");
+    }
+
+    #[test]
+    fn rename_moves_prompt_and_history_enforces_collisions_and_backs_up_overwrites() {
+        let test = TestStore::new();
+        let store = &test.store;
+
+        store.set("draft", "Draft v1.").unwrap();
+        store.set("draft", "Draft v2.").unwrap();
+        store.set("draft", "Draft v3.").unwrap();
+        assert_eq!(store.history("draft", None).unwrap().len(), 2);
+
+        let renamed = store.rename("draft", "final", false).unwrap();
+        assert_eq!(renamed.from, "draft");
+        assert_eq!(renamed.to, "final");
+        assert!(!renamed.overwritten);
+        assert_eq!(renamed.moved_history_revisions, 2);
+        assert!(!store.exists("draft").unwrap());
+        assert_eq!(store.get("final").unwrap(), "Draft v3.");
+        let final_hist = store.history("final", None).unwrap();
+        assert_eq!(final_hist.len(), 2);
+        assert_eq!(final_hist[0].description, "Draft v2.");
+        assert_eq!(final_hist[1].description, "Draft v1.");
+
+        // Collision refused without force; source remains untouched.
+        store.set("other", "Other prompt.").unwrap();
+        assert!(
+            store
+                .rename("final", "other", false)
+                .unwrap_err()
+                .contains("already exists")
+        );
+        assert_eq!(store.get("final").unwrap(), "Draft v3.");
+        assert_eq!(store.get("other").unwrap(), "Other prompt.");
+
+        // Force overwrite replaces destination, removes source, and keeps replaced dest in history.
+        let forced = store.rename("final", "other", true).unwrap();
+        assert!(forced.overwritten);
+        assert!(!store.exists("final").unwrap());
+        assert_eq!(store.get("other").unwrap(), "Draft v3.");
+        let other_hist = store.history("other", None).unwrap();
+        assert!(
+            other_hist
+                .iter()
+                .any(|rev| rev.description == "Other prompt.")
+        );
+        assert!(other_hist.iter().any(|rev| rev.description == "Draft v2."));
+
+        // Invalid names and missing source fail cleanly.
+        assert!(store.rename("missing", "target", false).is_err());
+        assert!(store.rename("other", "../evil", true).is_err());
+        assert!(store.rename("other", "other", true).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rename_and_copy_reject_symlink_sources_destinations_and_history() {
+        use std::os::unix::fs::symlink;
+
+        let test = TestStore::new();
+        let store = &test.store;
+        store.set("real", "Real content.").unwrap();
+
+        let outside = test.store.root().join("outside-target.txt");
+        fs::write(&outside, "secret").unwrap();
+
+        // Symlink source rejected.
+        symlink(&outside, store.path_for("sym-src")).unwrap();
+        assert!(store.copy("sym-src", "copied", false).is_err());
+        assert!(store.rename("sym-src", "moved", false).is_err());
+        assert!(!store.exists("copied").unwrap());
+        assert!(!store.exists("moved").unwrap());
+
+        // Symlink destination rejected even with force = true.
+        symlink(&outside, store.path_for("sym-dst")).unwrap();
+        assert!(store.copy("real", "sym-dst", true).is_err());
+        assert!(store.rename("real", "sym-dst", true).is_err());
+        assert_eq!(fs::read_to_string(&outside).unwrap(), "secret");
+        assert_eq!(store.get("real").unwrap(), "Real content.");
+
+        // Symlink history directory rejected on rename without modifying source or destination.
+        fs::create_dir_all(store.history_root()).unwrap();
+        let outside_dir = test.store.root().join("outside-dir");
+        fs::create_dir_all(&outside_dir).unwrap();
+        symlink(&outside_dir, store.history_dir_for("real")).unwrap();
+        assert!(store.rename("real", "moved-ok", false).is_err());
+        assert_eq!(store.get("real").unwrap(), "Real content.");
+        assert!(!store.exists("moved-ok").unwrap());
     }
 }

@@ -46,6 +46,8 @@ fn run() -> Result<(), String> {
         "get" | "expand" => cli_get(&rest),
         "show" => cli_show(&rest),
         "list" | "ls" => cli_list(&rest),
+        "rename" | "mv" => cli_rename(&rest),
+        "copy" | "cp" | "clone" => cli_copy(&rest),
         "history" => cli_history(&rest),
         "diff" => cli_diff(&rest),
         "restore" => cli_restore(&rest),
@@ -363,6 +365,73 @@ fn cli_delete(args: &[String]) -> Result<(), String> {
     };
     PromptStore::from_environment()?.delete(name)?;
     println!("Deleted '{name}'.");
+    Ok(())
+}
+
+fn parse_two_name_transfer_args<'a>(
+    command: &str,
+    args: &'a [String],
+) -> Result<(&'a str, &'a str, bool, bool), String> {
+    let mut names: Vec<&'a str> = Vec::new();
+    let mut force = false;
+    let mut as_json = false;
+
+    for arg in args {
+        match arg.as_str() {
+            "--force" | "-f" => force = true,
+            "--json" => as_json = true,
+            value if value.starts_with('-') => {
+                return Err(format!("unknown argument '{value}' for {command}"));
+            }
+            value => names.push(value),
+        }
+    }
+
+    let [from, to] = names.as_slice() else {
+        return Err(format!(
+            "usage: expander-mcp {command} <from> <to> [--force] [--json]"
+        ));
+    };
+    Ok((*from, *to, force, as_json))
+}
+
+fn cli_rename(args: &[String]) -> Result<(), String> {
+    let (from, to, force, as_json) = parse_two_name_transfer_args("rename", args)?;
+    let outcome = PromptStore::from_environment()?.rename(from, to, force)?;
+    if as_json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&outcome)
+                .map_err(|error| format!("could not encode rename output: {error}"))?
+        );
+    } else if outcome.overwritten {
+        println!(
+            "Renamed '{}' to '{}' (replaced existing '{}').",
+            outcome.from, outcome.to, outcome.to
+        );
+    } else {
+        println!("Renamed '{}' to '{}'.", outcome.from, outcome.to);
+    }
+    Ok(())
+}
+
+fn cli_copy(args: &[String]) -> Result<(), String> {
+    let (from, to, force, as_json) = parse_two_name_transfer_args("copy", args)?;
+    let outcome = PromptStore::from_environment()?.copy(from, to, force)?;
+    if as_json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&outcome)
+                .map_err(|error| format!("could not encode copy output: {error}"))?
+        );
+    } else if outcome.overwritten {
+        println!(
+            "Copied '{}' to '{}' (replaced existing '{}').",
+            outcome.from, outcome.to, outcome.to
+        );
+    } else {
+        println!("Copied '{}' to '{}'.", outcome.from, outcome.to);
+    }
     Ok(())
 }
 
@@ -807,6 +876,8 @@ fn print_help() {
            expander-mcp get <name> [args]     Print an expanded prompt\n\
            expander-mcp show <name>           Print a prompt's template, tags, and blanks\n\
            expander-mcp list [options]        List, filter, or paginate saved prompts\n\
+           expander-mcp rename <from> <to>    Atomically rename a prompt and its history\n\
+           expander-mcp copy <from> <to>      Atomically copy a prompt to a new name\n\
            expander-mcp history <name>        List saved backup revisions for a prompt\n\
            expander-mcp diff <name> [rev]     Diff current prompt against a backup revision\n\
            expander-mcp restore <name>        Restore a prompt from backup history\n\

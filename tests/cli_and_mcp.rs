@@ -228,7 +228,10 @@ fn mcp_serve_handles_full_stdio_protocol_session() {
     assert_eq!(responses[2]["id"], 1);
     assert_eq!(responses[2]["result"]["protocolVersion"], "2025-06-18");
     assert_eq!(responses[3]["id"], 2);
-    assert_eq!(responses[3]["result"]["tools"].as_array().unwrap().len(), 8);
+    assert_eq!(
+        responses[3]["result"]["tools"].as_array().unwrap().len(),
+        10
+    );
     assert_eq!(responses[4]["id"], 3);
     assert_eq!(responses[4]["result"]["structuredContent"]["saved"], true);
     assert_eq!(responses[5]["id"], 4);
