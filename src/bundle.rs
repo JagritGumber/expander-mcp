@@ -80,10 +80,12 @@ pub fn export_bundle(
     store: &PromptStore,
     prefix: Option<&str>,
     query: Option<&str>,
+    tags: &[String],
 ) -> Result<PromptBundle, String> {
     let page = store.list_page(&ListQuery {
         prefix,
         query,
+        tags,
         cursor: None,
         limit: None,
     })?;
@@ -253,7 +255,7 @@ mod tests {
         source.0.set("code-audit", "Audit for security.").unwrap();
         source.0.set("docs-guide", "Write docs.").unwrap();
 
-        let bundle = export_bundle(&source.0, Some("code-"), None).unwrap();
+        let bundle = export_bundle(&source.0, Some("code-"), None, &[]).unwrap();
         assert_eq!(bundle.format, BUNDLE_FORMAT);
         assert_eq!(bundle.version, BUNDLE_VERSION);
         assert_eq!(bundle.prompts.len(), 2);
@@ -355,7 +357,7 @@ mod tests {
         // Export refuses corrupted non-UTF-8 prompt files.
         fs::create_dir_all(store.0.root()).unwrap();
         fs::write(store.0.root().join("broken.md"), [0xff, 0xfe]).unwrap();
-        let err = export_bundle(&store.0, None, None).unwrap_err();
+        let err = export_bundle(&store.0, None, None, &[]).unwrap_err();
         assert!(err.contains("broken"), "unexpected: {err}");
     }
 }

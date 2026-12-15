@@ -420,7 +420,7 @@ fn fuzz_bundle_roundtrip_and_malformed_bundle_safety() {
         expected.insert(name, content);
     }
 
-    let exported = export_bundle(&source.0, None, None).unwrap();
+    let exported = export_bundle(&source.0, None, None, &[]).unwrap();
     let raw = serde_json::to_string(&exported).unwrap();
     let report = import_bundle(&target.0, &raw, ConflictMode::Fail, false).unwrap();
     assert_eq!(report.imported, 40);

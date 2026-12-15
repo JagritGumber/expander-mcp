@@ -15,7 +15,7 @@ use std::path::Path;
 use std::process::ExitCode;
 
 use bundle::ConflictMode;
-use store::{ListQuery, PromptStore};
+use store::{ListQuery, PromptMetadata, PromptStore};
 
 fn main() -> ExitCode {
     match run() {
@@ -72,11 +72,43 @@ fn run() -> Result<(), String> {
 
 fn cli_set(args: &[String]) -> Result<(), String> {
     let Some(name) = args.first() else {
-        return Err("usage: expander-mcp set <name> <prompt...> (or pipe prompt on stdin)".into());
+        return Err(
+            "usage: expander-mcp set <name> [--tag <t> ...] [--description <d>] [<prompt...>] (or pipe prompt on stdin)"
+                .into(),
+        );
     };
 
-    let content = if args.len() > 1 {
-        args[1..].join(" ")
+    let mut tags: Vec<String> = Vec::new();
+    let mut description: Option<String> = None;
+    let mut index = 1;
+    while index < args.len() {
+        let arg = args[index].as_str();
+        if arg == "--" {
+            index += 1;
+            break;
+        } else if arg == "--tag" || arg == "-t" || arg == "--tags" {
+            let value = take_flag_value(arg, args.get(index + 1))?;
+            push_tag_values(&mut tags, value)?;
+            index += 2;
+        } else if let Some(value) = arg
+            .strip_prefix("--tag=")
+            .or_else(|| arg.strip_prefix("--tags="))
+        {
+            push_tag_values(&mut tags, require_non_empty_value("--tag", value)?)?;
+            index += 1;
+        } else if arg == "--description" || arg == "-d" {
+            description = Some(take_flag_value(arg, args.get(index + 1))?.to_string());
+            index += 2;
+        } else if let Some(value) = arg.strip_prefix("--description=") {
+            description = Some(require_non_empty_value("--description", value)?.to_string());
+            index += 1;
+        } else {
+            break;
+        }
+    }
+
+    let content = if index < args.len() {
+        args[index..].join(" ")
     } else {
         let mut content = String::new();
         io::stdin()
@@ -89,7 +121,19 @@ fn cli_set(args: &[String]) -> Result<(), String> {
         return Err("prompt content cannot be empty".into());
     }
 
-    PromptStore::from_environment()?.set(name, &content)?;
+    let store = PromptStore::from_environment()?;
+    if !tags.is_empty() || description.is_some() {
+        let existing = store::parse_document(&content);
+        let mut combined_tags = existing.metadata.tags;
+        combined_tags.extend(tags);
+        let metadata = PromptMetadata {
+            tags: store::normalize_tags(combined_tags)?,
+            description: description.or(existing.metadata.description),
+        };
+        store.set_with_metadata(name, &existing.body, &metadata, None)?;
+    } else {
+        store.set(name, &content)?;
+    }
     println!("Saved '{name}'.");
     Ok(())
 }
@@ -98,7 +142,7 @@ fn cli_get(args: &[String]) -> Result<(), String> {
     let Some(name) = args.first() else {
         return Err("usage: expander-mcp get <name> [arguments...]".into());
     };
-    let prompt = PromptStore::from_environment()?.get(name)?;
+    let doc = PromptStore::from_environment()?.get_document(name)?;
     let extra = args.get(1..).unwrap_or_default();
     let arguments = extra.join(" ");
     // Preserve shell-quoted `KEY=value with spaces` arguments that the shell
@@ -115,7 +159,7 @@ fn cli_get(args: &[String]) -> Result<(), String> {
             }
         }
     }
-    let expansion = template::expand_with(&prompt, &arguments, &named);
+    let expansion = template::expand_with(&doc.body, &arguments, &named);
     print!("{}", expansion.text);
     if !expansion.text.ends_with('\n') {
         println!();
@@ -142,14 +186,21 @@ fn cli_show(args: &[String]) -> Result<(), String> {
     let [name] = args else {
         return Err("usage: expander-mcp show <name>".into());
     };
-    let prompt = PromptStore::from_environment()?.get(name)?;
-    print!("{prompt}");
-    if !prompt.ends_with('\n') {
+    let doc = PromptStore::from_environment()?.get_document(name)?;
+    print!("{}", doc.body);
+    if !doc.body.ends_with('\n') {
         println!();
     }
 
-    let blanks = template::placeholders(&prompt);
-    let positional = template::positional(&prompt);
+    if let Some(description) = doc.metadata.description.as_deref() {
+        println!("\nDescription: {description}");
+    }
+    if !doc.metadata.tags.is_empty() {
+        println!("\nTags: {}", doc.metadata.tags.join(", "));
+    }
+
+    let blanks = template::placeholders(&doc.body);
+    let positional = template::positional(&doc.body);
     if blanks.is_empty() && positional.is_empty() {
         println!("\nNo blanks.");
     }
@@ -184,7 +235,7 @@ fn cli_show(args: &[String]) -> Result<(), String> {
     if !positional.is_empty() {
         println!("\nPositional: {}", positional.join(", "));
     }
-    let issues = template::validate_template(&prompt);
+    let issues = template::validate_template(&doc.body);
     if !issues.is_empty() {
         println!("\nTemplate warnings:");
         for issue in issues {
@@ -197,6 +248,7 @@ fn cli_show(args: &[String]) -> Result<(), String> {
 fn cli_list(args: &[String]) -> Result<(), String> {
     let mut prefix: Option<String> = None;
     let mut query: Option<String> = None;
+    let mut tags: Vec<String> = Vec::new();
     let mut cursor: Option<String> = None;
     let mut limit: Option<usize> = None;
     let mut as_json = false;
@@ -219,6 +271,13 @@ fn cli_list(args: &[String]) -> Result<(), String> {
         } else if let Some(value) = arg.strip_prefix("--query=") {
             query = Some(require_non_empty_value("--query", value)?.to_string());
             index += 1;
+        } else if arg == "--tag" || arg == "-t" {
+            let value = take_flag_value(arg, args.get(index + 1))?;
+            push_tag_values(&mut tags, value)?;
+            index += 2;
+        } else if let Some(value) = arg.strip_prefix("--tag=") {
+            push_tag_values(&mut tags, require_non_empty_value("--tag", value)?)?;
+            index += 1;
         } else if arg == "--cursor" {
             cursor = Some(take_flag_value("--cursor", args.get(index + 1))?.to_string());
             index += 2;
@@ -236,7 +295,7 @@ fn cli_list(args: &[String]) -> Result<(), String> {
             index += 1;
         } else {
             return Err(
-                "usage: expander-mcp list [--prefix <p>] [--query <q>] [--limit <n>] [--cursor <c>] [--json]"
+                "usage: expander-mcp list [--prefix <p>] [--query <q>] [--tag <t> ...] [--limit <n>] [--cursor <c>] [--json]"
                     .into(),
             );
         }
@@ -245,6 +304,7 @@ fn cli_list(args: &[String]) -> Result<(), String> {
     let page = PromptStore::from_environment()?.list_page(&ListQuery {
         prefix: prefix.as_deref(),
         query: query.as_deref(),
+        tags: &tags,
         cursor: cursor.as_deref(),
         limit,
     })?;
@@ -272,10 +332,15 @@ fn cli_list(args: &[String]) -> Result<(), String> {
 
     for entry in page.entries {
         let prompt = entry.summary;
-        if prompt.description.is_empty() {
-            println!("{}", prompt.name);
+        let tag_suffix = if prompt.tags.is_empty() {
+            String::new()
         } else {
-            println!("{:<24} {}", prompt.name, prompt.description);
+            format!(" [{}]", prompt.tags.join(", "))
+        };
+        if prompt.description.is_empty() {
+            println!("{}{tag_suffix}", prompt.name);
+        } else {
+            println!("{:<24} {}{tag_suffix}", prompt.name, prompt.description);
         }
     }
     if let Some(next_cursor) = page.next_cursor {
@@ -415,6 +480,7 @@ fn cli_export(args: &[String]) -> Result<(), String> {
     let mut output_path: Option<String> = None;
     let mut prefix: Option<String> = None;
     let mut query: Option<String> = None;
+    let mut tags: Vec<String> = Vec::new();
 
     let mut index = 0;
     while index < args.len() {
@@ -437,15 +503,23 @@ fn cli_export(args: &[String]) -> Result<(), String> {
         } else if let Some(value) = arg.strip_prefix("--query=") {
             query = Some(require_non_empty_value("--query", value)?.to_string());
             index += 1;
+        } else if arg == "--tag" || arg == "-t" {
+            let value = take_flag_value(arg, args.get(index + 1))?;
+            push_tag_values(&mut tags, value)?;
+            index += 2;
+        } else if let Some(value) = arg.strip_prefix("--tag=") {
+            push_tag_values(&mut tags, require_non_empty_value("--tag", value)?)?;
+            index += 1;
         } else {
             return Err(
-                "usage: expander-mcp export [--output <path>] [--prefix <p>] [--query <q>]".into(),
+                "usage: expander-mcp export [--output <path>] [--prefix <p>] [--query <q>] [--tag <t> ...]"
+                    .into(),
             );
         }
     }
 
     let store = PromptStore::from_environment()?;
-    let exported = bundle::export_bundle(&store, prefix.as_deref(), query.as_deref())?;
+    let exported = bundle::export_bundle(&store, prefix.as_deref(), query.as_deref(), &tags)?;
     let mut encoded = serde_json::to_string_pretty(&exported)
         .map_err(|error| format!("could not encode export bundle: {error}"))?;
     encoded.push('\n');
@@ -562,6 +636,13 @@ fn cli_import(args: &[String]) -> Result<(), String> {
             "Imported {}, overwritten {}, skipped {}.",
             report.imported, report.overwritten, report.skipped
         );
+    }
+    Ok(())
+}
+
+fn push_tag_values(tags: &mut Vec<String>, raw: &str) -> Result<(), String> {
+    for part in raw.split(',') {
+        tags.push(store::normalize_tag(part)?);
     }
     Ok(())
 }

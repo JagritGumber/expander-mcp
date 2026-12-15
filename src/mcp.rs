@@ -287,6 +287,7 @@ fn execute_tool(store: &PromptStore, params: &Value) -> Result<(Value, Option<St
             let page = store.list_page(&ListQuery {
                 prefix,
                 query,
+                tags: &[],
                 cursor,
                 limit,
             })?;
@@ -430,6 +431,7 @@ fn list_mcp_prompts(store: &PromptStore, params: &Value) -> Result<Value, String
     let page = store.list_page(&ListQuery {
         prefix,
         query,
+        tags: &[],
         cursor,
         limit,
     })?;

@@ -10,6 +10,9 @@ const HISTORY_DIR_NAME: &str = ".history";
 const LEGACY_BACKUP_REVISION: &str = "bak";
 const CURSOR_PREFIX: &str = "after:";
 const MAX_HISTORY_REVISIONS: usize = 50;
+pub const MAX_TAG_LEN: usize = 32;
+pub const MAX_TAGS_PER_PROMPT: usize = 32;
+const MAX_DESCRIPTION_LEN: usize = 200;
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 const WINDOWS_RESERVED_NAMES: &[&str] = &[
@@ -17,22 +20,41 @@ const WINDOWS_RESERVED_NAMES: &[&str] = &[
     "com9", "lpt1", "lpt2", "lpt3", "lpt4", "lpt5", "lpt6", "lpt7", "lpt8", "lpt9",
 ];
 
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct PromptMetadata {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tags: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PromptDocument {
+    pub raw: String,
+    pub body: String,
+    pub metadata: PromptMetadata,
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct PromptSummary {
     pub name: String,
     pub description: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tags: Vec<String>,
 }
 
 #[derive(Debug, Clone)]
 pub struct PromptEntry {
     pub summary: PromptSummary,
     pub content: Option<String>,
+    pub body: Option<String>,
 }
 
 #[derive(Debug, Clone, Default)]
 pub struct ListQuery<'a> {
     pub prefix: Option<&'a str>,
     pub query: Option<&'a str>,
+    pub tags: &'a [String],
     pub cursor: Option<&'a str>,
     pub limit: Option<usize>,
 }
@@ -158,6 +180,20 @@ impl PromptStore {
         write_atomic(&destination, content.as_bytes())
     }
 
+    /// Saves `body` with optional frontmatter metadata (`tags`, `description`), returning
+    /// the saved content's version hash. When metadata is empty, the file stays plain Markdown.
+    pub fn set_with_metadata(
+        &self,
+        name: &str,
+        body: &str,
+        metadata: &PromptMetadata,
+        expected_version: Option<&str>,
+    ) -> Result<String, String> {
+        let formatted = format_document(body, metadata)?;
+        self.set_checked(name, &formatted, expected_version)?;
+        Ok(version(&formatted))
+    }
+
     pub fn get(&self, name: &str) -> Result<String, String> {
         validate_name(name)?;
         let path = self.path_for(name);
@@ -173,6 +209,11 @@ impl PromptStore {
         })?;
         String::from_utf8(bytes)
             .map_err(|_| format!("prompt '{name}' is corrupted (not valid UTF-8)"))
+    }
+
+    pub fn get_document(&self, name: &str) -> Result<PromptDocument, String> {
+        let raw = self.get(name)?;
+        Ok(parse_document(&raw))
     }
 
     pub fn exists(&self, name: &str) -> Result<bool, String> {
@@ -226,13 +267,32 @@ impl PromptStore {
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
                 Err(error) => return Err(format!("could not read prompt '{name}': {error}")),
             };
-            let (description, content) = match String::from_utf8(bytes) {
-                Ok(content) => (first_line(&content), Some(content)),
-                Err(_) => (UNREADABLE_UTF8_DESCRIPTION.to_string(), None),
+            let (description, tags, content, body) = match String::from_utf8(bytes) {
+                Ok(raw) => {
+                    let doc = parse_document(&raw);
+                    let description = summary_description(&doc);
+                    (
+                        description,
+                        doc.metadata.tags,
+                        Some(doc.raw),
+                        Some(doc.body),
+                    )
+                }
+                Err(_) => (
+                    UNREADABLE_UTF8_DESCRIPTION.to_string(),
+                    Vec::new(),
+                    None,
+                    None,
+                ),
             };
             prompts.push(PromptEntry {
-                summary: PromptSummary { name, description },
+                summary: PromptSummary {
+                    name,
+                    description,
+                    tags,
+                },
                 content,
+                body,
             });
         }
 
@@ -240,7 +300,7 @@ impl PromptStore {
         Ok(prompts)
     }
 
-    /// Lists prompts filtered by optional prefix and case-insensitive substring query,
+    /// Lists prompts filtered by optional prefix, tags, and case-insensitive substring query,
     /// with deterministic keyset cursor pagination.
     pub fn list_page(&self, params: &ListQuery<'_>) -> Result<PromptPage, String> {
         if params.limit == Some(0) {
@@ -256,6 +316,7 @@ impl PromptStore {
             .map(str::trim)
             .filter(|value| !value.is_empty())
             .map(str::to_lowercase);
+        let required_tags = normalize_tags(params.tags)?;
 
         let mut matched: Vec<PromptEntry> = self
             .list_entries()?
@@ -266,14 +327,23 @@ impl PromptStore {
                         return false;
                     }
                 }
+                if !required_tags.is_empty()
+                    && !required_tags
+                        .iter()
+                        .all(|tag| entry.summary.tags.binary_search(tag).is_ok())
+                {
+                    return false;
+                }
                 if let Some(needle) = needle.as_deref() {
                     let in_name = entry.summary.name.to_lowercase().contains(needle);
                     let in_desc = entry.summary.description.to_lowercase().contains(needle);
+                    let in_tags = entry.summary.tags.iter().any(|tag| tag.contains(needle));
                     let in_body = entry
-                        .content
+                        .body
                         .as_deref()
+                        .or(entry.content.as_deref())
                         .is_some_and(|text| text.to_lowercase().contains(needle));
-                    if !(in_name || in_desc || in_body) {
+                    if !(in_name || in_desc || in_tags || in_body) {
                         return false;
                     }
                 }
@@ -664,7 +734,7 @@ fn version_bytes(bytes: &[u8]) -> String {
 
 fn revision_from_bytes(revision: String, bytes: &[u8]) -> PromptRevision {
     let description = match std::str::from_utf8(bytes) {
-        Ok(content) => first_line(content),
+        Ok(content) => summary_description(&parse_document(content)),
         Err(_) => UNREADABLE_UTF8_DESCRIPTION.to_string(),
     };
     PromptRevision {
@@ -762,6 +832,232 @@ pub(crate) fn validate_name(name: &str) -> Result<(), String> {
         ));
     }
     Ok(())
+}
+
+fn summary_description(doc: &PromptDocument) -> String {
+    if let Some(description) = doc
+        .metadata
+        .description
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        return first_line(description);
+    }
+    first_line(&doc.body)
+}
+
+/// Validates and normalizes a single prompt tag (trimmed, lowercased ASCII).
+pub fn normalize_tag(raw: &str) -> Result<String, String> {
+    let tag = raw.trim().to_ascii_lowercase();
+    let mut chars = tag.chars();
+    let Some(first) = chars.next() else {
+        return Err("tag cannot be empty".into());
+    };
+    if !first.is_ascii_alphanumeric()
+        || tag.len() > MAX_TAG_LEN
+        || tag.ends_with('/')
+        || tag.contains("//")
+        || !chars.all(|ch| {
+            ch.is_ascii_lowercase() || ch.is_ascii_digit() || matches!(ch, '-' | '_' | '/')
+        })
+    {
+        return Err(format!(
+            "invalid tag '{raw}' (use letters, digits, '-', '_', or '/'; max {MAX_TAG_LEN} chars)"
+        ));
+    }
+    Ok(tag)
+}
+
+/// Normalizes, sorts, and deduplicates a list of prompt tags.
+pub fn normalize_tags<I, S>(tags: I) -> Result<Vec<String>, String>
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<str>,
+{
+    let mut out = Vec::new();
+    for tag in tags {
+        out.push(normalize_tag(tag.as_ref())?);
+    }
+    out.sort();
+    out.dedup();
+    if out.len() > MAX_TAGS_PER_PROMPT {
+        return Err(format!(
+            "too many tags ({}; maximum is {MAX_TAGS_PER_PROMPT})",
+            out.len()
+        ));
+    }
+    Ok(out)
+}
+
+/// Parses optional YAML-style frontmatter (`tags`, `description`) from a prompt file.
+/// Plain Markdown files without frontmatter, or files whose leading `---` block does not
+/// represent valid Expander metadata, are returned intact with empty metadata.
+pub fn parse_document(raw: &str) -> PromptDocument {
+    match parse_frontmatter(raw) {
+        Some((metadata, body)) if !body.trim().is_empty() => PromptDocument {
+            raw: raw.to_string(),
+            body: body.to_string(),
+            metadata,
+        },
+        _ => PromptDocument {
+            raw: raw.to_string(),
+            body: raw.to_string(),
+            metadata: PromptMetadata::default(),
+        },
+    }
+}
+
+/// Formats a prompt body with optional frontmatter metadata. When metadata is empty,
+/// returns `body` untouched so plain prompt files stay plain Markdown.
+pub fn format_document(body: &str, metadata: &PromptMetadata) -> Result<String, String> {
+    if body.trim().is_empty() {
+        return Err("prompt content cannot be empty".into());
+    }
+    let tags = normalize_tags(&metadata.tags)?;
+    let description = match metadata.description.as_deref().map(str::trim) {
+        None | Some("") => None,
+        Some(value) => {
+            if value.contains(['\n', '\r']) {
+                return Err("prompt description must be a single line".into());
+            }
+            if value.chars().count() > MAX_DESCRIPTION_LEN {
+                return Err(format!(
+                    "prompt description is too long (maximum is {MAX_DESCRIPTION_LEN} characters)"
+                ));
+            }
+            Some(value)
+        }
+    };
+
+    if tags.is_empty() && description.is_none() {
+        return Ok(body.to_string());
+    }
+
+    let mut out = String::from("---\n");
+    if let Some(description) = description {
+        let encoded = if needs_quoting(description) {
+            serde_json::to_string(description)
+                .map_err(|error| format!("could not encode description: {error}"))?
+        } else {
+            description.to_string()
+        };
+        out.push_str(&format!("description: {encoded}\n"));
+    }
+    if !tags.is_empty() {
+        out.push_str(&format!("tags: [{}]\n", tags.join(", ")));
+    }
+    out.push_str("---\n");
+    out.push_str(body);
+    Ok(out)
+}
+
+fn needs_quoting(value: &str) -> bool {
+    value.contains([':', '#', '"', '\'', '\t'])
+        || value.starts_with(['-', '[', '{', ' ', '*'])
+        || value.ends_with(' ')
+}
+
+fn parse_frontmatter(raw: &str) -> Option<(PromptMetadata, &str)> {
+    let after_open = raw
+        .strip_prefix("---\n")
+        .or_else(|| raw.strip_prefix("---\r\n"))?;
+
+    let mut offset = 0;
+    let mut close_range: Option<(usize, usize)> = None;
+    for chunk in after_open.split_inclusive('\n') {
+        let line = chunk.trim_end_matches(['\r', '\n']);
+        if line == "---" {
+            close_range = Some((offset, offset + chunk.len()));
+            break;
+        }
+        offset += chunk.len();
+    }
+    let (header_end, body_start) = close_range?;
+    let header = &after_open[..header_end];
+    let body = &after_open[body_start..];
+
+    let mut saw_known_key = false;
+    let mut in_tags_list = false;
+    let mut raw_tags = Vec::new();
+    let mut description: Option<String> = None;
+
+    for raw_line in header.lines() {
+        let trimmed = raw_line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if in_tags_list {
+            if let Some(item) = trimmed.strip_prefix('-') {
+                let value = unquote_frontmatter_value(item.trim());
+                if value.is_empty() {
+                    return None;
+                }
+                raw_tags.push(value);
+                continue;
+            }
+            in_tags_list = false;
+        }
+
+        let (key, raw_value) = trimmed.split_once(':')?;
+        let key = key.trim();
+        let value = raw_value.trim();
+        match key {
+            "tags" => {
+                saw_known_key = true;
+                if value.is_empty() {
+                    in_tags_list = true;
+                } else if let Some(inner) =
+                    value.strip_prefix('[').and_then(|v| v.strip_suffix(']'))
+                {
+                    if !inner.trim().is_empty() {
+                        for item in inner.split(',') {
+                            let tag = unquote_frontmatter_value(item.trim());
+                            if tag.is_empty() {
+                                return None;
+                            }
+                            raw_tags.push(tag);
+                        }
+                    }
+                } else {
+                    for item in value.split(',') {
+                        let tag = unquote_frontmatter_value(item.trim());
+                        if tag.is_empty() {
+                            return None;
+                        }
+                        raw_tags.push(tag);
+                    }
+                }
+            }
+            "description" => {
+                saw_known_key = true;
+                let parsed = unquote_frontmatter_value(value);
+                if !parsed.is_empty() {
+                    description = Some(parsed);
+                }
+            }
+            _ => return None,
+        }
+    }
+
+    if !saw_known_key {
+        return None;
+    }
+    let tags = normalize_tags(raw_tags).ok()?;
+    Some((PromptMetadata { tags, description }, body))
+}
+
+fn unquote_frontmatter_value(value: &str) -> String {
+    if value.starts_with('"') && value.ends_with('"') && value.len() >= 2 {
+        if let Ok(decoded) = serde_json::from_str::<String>(value) {
+            return decoded;
+        }
+        return value[1..value.len() - 1].to_string();
+    }
+    if value.starts_with('\'') && value.ends_with('\'') && value.len() >= 2 {
+        return value[1..value.len() - 1].replace("''", "'");
+    }
+    value.to_string()
 }
 
 fn first_line(content: &str) -> String {
@@ -1298,5 +1594,117 @@ mod tests {
                 })
                 .is_err()
         );
+    }
+
+    #[test]
+    fn saves_parses_and_filters_prompt_tags_without_breaking_plain_files() {
+        let test = TestStore::new();
+        let store = &test.store;
+
+        // Legacy plain prompt file without frontmatter continues working identically.
+        store
+            .set("plain", "Plain prompt without metadata.")
+            .unwrap();
+        let plain_doc = store.get_document("plain").unwrap();
+        assert_eq!(plain_doc.body, "Plain prompt without metadata.");
+        assert!(plain_doc.metadata.tags.is_empty());
+        assert_eq!(plain_doc.metadata.description, None);
+
+        // Prompt with Markdown horizontal rules that are not frontmatter stays untouched.
+        let markdown_rules = "---\nNot frontmatter heading\n---\nActual body.\n";
+        store.set("rules", markdown_rules).unwrap();
+        let rules_doc = store.get_document("rules").unwrap();
+        assert_eq!(rules_doc.body, markdown_rules);
+        assert!(rules_doc.metadata.tags.is_empty());
+
+        // Tagged prompt normalizes, sorts, and deduplicates tags deterministically.
+        let meta = PromptMetadata {
+            tags: vec![
+                "Security".into(),
+                "rust".into(),
+                "RUST".into(),
+                "team/backend".into(),
+            ],
+            description: Some("Strict Rust security audit: v2".into()),
+        };
+        let saved_ver = store
+            .set_with_metadata("audit", "Review {{FILE}} for bugs.", &meta, None)
+            .unwrap();
+        let doc = store.get_document("audit").unwrap();
+        assert_eq!(version(&doc.raw), saved_ver);
+        assert_eq!(doc.body, "Review {{FILE}} for bugs.");
+        assert_eq!(doc.metadata.tags, vec!["rust", "security", "team/backend"]);
+        assert_eq!(
+            doc.metadata.description.as_deref(),
+            Some("Strict Rust security audit: v2")
+        );
+
+        // YAML block-list frontmatter written by hand also parses cleanly.
+        let yaml_block = "---\ntags:\n  - Rust\n  - docs\n---\nWrite docs for {{TOPIC}}.\n";
+        store.set("docs-guide", yaml_block).unwrap();
+        let yaml_doc = store.get_document("docs-guide").unwrap();
+        assert_eq!(yaml_doc.metadata.tags, vec!["docs", "rust"]);
+        assert_eq!(yaml_doc.body, "Write docs for {{TOPIC}}.\n");
+
+        // Deterministic tag filtering (AND semantics, case-insensitive).
+        let rust_page = store
+            .list_page(&ListQuery {
+                tags: &["RUST".to_string()],
+                ..ListQuery::default()
+            })
+            .unwrap();
+        let rust_names: Vec<&str> = rust_page
+            .entries
+            .iter()
+            .map(|e| e.summary.name.as_str())
+            .collect();
+        assert_eq!(rust_names, vec!["audit", "docs-guide"]);
+
+        let multi_tag = store
+            .list_page(&ListQuery {
+                tags: &["rust".to_string(), "security".to_string()],
+                ..ListQuery::default()
+            })
+            .unwrap();
+        assert_eq!(multi_tag.entries.len(), 1);
+        assert_eq!(multi_tag.entries[0].summary.name, "audit");
+        assert_eq!(
+            multi_tag.entries[0].summary.description,
+            "Strict Rust security audit: v2"
+        );
+
+        // Query search also matches tags.
+        let by_query = store
+            .list_page(&ListQuery {
+                query: Some("team/backend"),
+                ..ListQuery::default()
+            })
+            .unwrap();
+        assert_eq!(by_query.entries.len(), 1);
+        assert_eq!(by_query.entries[0].summary.name, "audit");
+
+        // Invalid tags are rejected cleanly on save and filter.
+        for bad_tag in [
+            "",
+            "   ",
+            "-leading",
+            "has space",
+            "bad//slash",
+            "end/",
+            &"a".repeat(33),
+        ] {
+            assert!(
+                normalize_tag(bad_tag).is_err(),
+                "expected tag '{bad_tag}' to fail"
+            );
+            assert!(
+                store
+                    .list_page(&ListQuery {
+                        tags: &[bad_tag.to_string()],
+                        ..ListQuery::default()
+                    })
+                    .is_err()
+            );
+        }
     }
 }
