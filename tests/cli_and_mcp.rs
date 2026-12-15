@@ -1666,6 +1666,10 @@ fn cli_completions_for_bash_zsh_and_fish() {
         let script = String::from_utf8(first.stdout).unwrap();
         assert!(script.contains(marker));
         assert!(script.contains("inspect"));
+        assert!(script.contains("lint"));
+        assert!(script.contains("render"));
+        assert!(script.contains("search"));
+        assert!(script.contains("prune"));
         assert!(script.contains("rename"));
         assert!(script.contains("copy"));
         assert!(script.contains("completions"));
@@ -1681,4 +1685,461 @@ fn cli_completions_for_bash_zsh_and_fish() {
             "expected failure for {bad:?}"
         );
     }
+}
+
+#[test]
+fn cli_and_mcp_static_prompt_lint_diagnostics_and_strict_mode() {
+    let env = TempDir::new();
+
+    assert!(
+        env.run(
+            &[
+                "set",
+                "shared",
+                "--tag",
+                "rust",
+                "Check {{FOCUS=security}} with {{env|staging}}.",
+            ],
+            None,
+        )
+        .status
+        .success()
+    );
+    assert!(
+        env.run(&["set", "clean", "Inspect {{FILE}}.\n{{> shared}}"], None)
+            .status
+            .success()
+    );
+
+    // Clean library passes lint and lint --strict.
+    let clean_out = env.run(&["lint", "--strict", "--json"], None);
+    assert!(clean_out.status.success());
+    let clean_report: Value = serde_json::from_slice(&clean_out.stdout).unwrap();
+    assert_eq!(clean_report["summary"]["prompts_checked"], 2);
+    assert_eq!(clean_report["summary"]["errors"], 0);
+    assert_eq!(clean_report["summary"]["warnings"], 0);
+    assert_eq!(clean_report["summary"]["passed"], true);
+
+    // Add a warnings-only prompt (duplicate/empty tags + unused default override).
+    let warn_content =
+        "---\ntags: [rust, RUST, ]\n---\nFirst {{env|dev}} then {{env|prod}}.\n{{> shared}}";
+    assert!(
+        env.run(&["set", "warn-only"], Some(warn_content))
+            .status
+            .success()
+    );
+
+    // Without --strict, warnings still exit 0; with --strict, warnings exit non-zero.
+    let warn_ok = env.run(&["lint", "warn-only", "--json"], None);
+    assert!(warn_ok.status.success());
+    let warn_report: Value = serde_json::from_slice(&warn_ok.stdout).unwrap();
+    assert_eq!(warn_report["summary"]["errors"], 0);
+    assert!(warn_report["summary"]["warnings"].as_u64().unwrap() >= 3);
+    assert_eq!(warn_report["summary"]["passed"], true);
+
+    let warn_strict = env.run(&["lint", "warn-only", "--strict"], None);
+    assert!(!warn_strict.status.success());
+    assert!(
+        String::from_utf8(warn_strict.stderr)
+            .unwrap()
+            .contains("--strict")
+    );
+
+    // Add prompts with dangling include, include cycle, and malformed placeholders.
+    assert!(
+        env.run(
+            &[
+                "set",
+                "dangling",
+                "Use {{> ghost-part}} and {{args|bad}} and {{env=dev}}"
+            ],
+            None,
+        )
+        .status
+        .success()
+    );
+    assert!(
+        env.run(&["set", "cyc-a", "A {{> cyc-b}}"], None)
+            .status
+            .success()
+    );
+    assert!(
+        env.run(&["set", "cyc-b", "B {{> cyc-a}}"], None)
+            .status
+            .success()
+    );
+
+    let fail_out = env.run(&["lint", "--json"], None);
+    assert!(!fail_out.status.success());
+    let fail_report: Value = serde_json::from_slice(&fail_out.stdout).unwrap();
+    assert_eq!(fail_report["summary"]["passed"], false);
+    let codes: Vec<&str> = fail_report["diagnostics"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|d| d["code"].as_str().unwrap())
+        .collect();
+    assert!(codes.contains(&"dangling_include"));
+    assert!(codes.contains(&"include_cycle"));
+    assert!(codes.contains(&"malformed_placeholder"));
+    assert!(codes.contains(&"duplicate_tag"));
+    assert!(codes.contains(&"empty_tag"));
+    assert!(codes.contains(&"unused_default_override"));
+
+    // MCP prompt_lint over stdio JSON-RPC returns identical structured report.
+    let session = [
+        r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"prompt_lint","arguments":{}}}"#,
+        r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"prompt_lint","arguments":{"name":"clean"}}}"#,
+        r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"prompt_lint","arguments":{"name":"does-not-exist"}}}"#,
+    ]
+    .join("\n")
+        + "\n";
+    let mcp_out = env.run(&["serve"], Some(&session));
+    assert!(mcp_out.status.success());
+    let responses: Vec<Value> = String::from_utf8(mcp_out.stdout)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(responses[0]["result"]["structuredContent"], fail_report);
+    assert_eq!(
+        responses[1]["result"]["structuredContent"]["summary"]["passed"],
+        true
+    );
+    assert_eq!(responses[2]["result"]["isError"], true);
+}
+
+#[test]
+fn cli_render_trace_json_and_human_explain_mode() {
+    let env = TempDir::new();
+
+    assert!(
+        env.run(
+            &[
+                "set",
+                "leaf",
+                "--tag",
+                "shared",
+                "Leaf env={{env|staging}} focus={{FOCUS=security}}.",
+            ],
+            None,
+        )
+        .status
+        .success()
+    );
+    assert!(
+        env.run(&["set", "mid", "Mid arg1=$1 -> {{> leaf}}"], None)
+            .status
+            .success()
+    );
+    assert!(
+        env.run(
+            &[
+                "set",
+                "root",
+                "Review {{FILE: file path}} ($ARGUMENTS) {{NOTES?}}\n{{> mid}}",
+            ],
+            None,
+        )
+        .status
+        .success()
+    );
+
+    // Compare `get` output with `render --trace --json` rendered output.
+    let get_out = env.run(
+        &["get", "root", "alpha", "FILE=src/my file.rs", "FOCUS=perf"],
+        None,
+    );
+    assert!(get_out.status.success());
+
+    let trace_out = env.run(
+        &[
+            "render",
+            "root",
+            "--trace",
+            "--json",
+            "alpha",
+            "FILE=src/my file.rs",
+            "FOCUS=perf",
+        ],
+        None,
+    );
+    assert!(trace_out.status.success());
+    let trace: Value = serde_json::from_slice(&trace_out.stdout).unwrap();
+    assert_eq!(trace["name"], "root");
+    assert_eq!(
+        format!("{}\n", trace["rendered"].as_str().unwrap()),
+        String::from_utf8(get_out.stdout).unwrap()
+    );
+    assert_eq!(trace["include_chain"].as_array().unwrap().len(), 2);
+    assert_eq!(trace["include_chain"][0]["from"], "root");
+    assert_eq!(trace["include_chain"][0]["target"], "mid");
+    assert_eq!(trace["include_chain"][0]["depth"], 1);
+    assert_eq!(trace["include_chain"][1]["from"], "mid");
+    assert_eq!(trace["include_chain"][1]["target"], "leaf");
+    assert_eq!(trace["include_chain"][1]["depth"], 2);
+    assert_eq!(
+        trace["defaults_used"],
+        json!([{"name": "env", "value": "staging", "occurrences": 1}])
+    );
+    assert_eq!(trace["unresolved"].as_array().unwrap().len(), 1);
+    assert_eq!(trace["unresolved"][0]["name"], "NOTES");
+    assert_eq!(trace["stats"]["lines"], 2);
+    assert_eq!(trace["stats"]["include_count"], 2);
+    assert_eq!(trace["stats"]["max_include_depth"], 2);
+    assert_eq!(
+        trace["stats"]["bytes"].as_u64().unwrap() as usize,
+        trace["rendered"].as_str().unwrap().len()
+    );
+    assert_eq!(
+        trace["stats"]["chars"].as_u64().unwrap() as usize,
+        trace["rendered"].as_str().unwrap().chars().count()
+    );
+
+    // Determinism across repeated calls.
+    let trace_second = env.run(
+        &[
+            "render",
+            "--trace",
+            "--json",
+            "root",
+            "alpha",
+            "FILE=src/my file.rs",
+            "FOCUS=perf",
+        ],
+        None,
+    );
+    assert!(trace_second.status.success());
+    assert_eq!(trace_out.stdout, trace_second.stdout);
+
+    // Human-readable trace mode works.
+    let human = env.run(
+        &["render", "root", "--trace", "alpha", "FILE=src/lib.rs"],
+        None,
+    );
+    assert!(human.status.success());
+    let human_text = String::from_utf8(human.stdout).unwrap();
+    assert!(human_text.contains("Render trace: root"));
+    assert!(human_text.contains("[depth 1] root -> mid"));
+    assert!(human_text.contains("[depth 2] mid -> leaf"));
+    assert!(human_text.contains("--- Rendered Output ---"));
+
+    // Usage errors fail cleanly.
+    assert!(!env.run(&["render"], None).status.success());
+    assert!(
+        !env.run(&["render", "root", "--bogus"], None)
+            .status
+            .success()
+    );
+}
+
+#[test]
+fn cli_and_mcp_ranked_prompt_search_and_snippets() {
+    let env = TempDir::new();
+
+    assert!(
+        env.run(&["set", "audit", "Baseline engineering checklist."], None)
+            .status
+            .success()
+    );
+    assert!(
+        env.run(
+            &[
+                "set",
+                "audit-rust",
+                "--tag",
+                "rust",
+                "Inspect lifetimes and unsafe blocks.",
+            ],
+            None,
+        )
+        .status
+        .success()
+    );
+    assert!(
+        env.run(
+            &[
+                "set",
+                "memory-guide",
+                "--tag",
+                "audit",
+                "--tag",
+                "rust",
+                "Verify allocation limits and buffer bounds.",
+            ],
+            None,
+        )
+        .status
+        .success()
+    );
+    assert!(
+        env.run(
+            &["set", "zeta-note", "Always run an audit before shipping."],
+            None,
+        )
+        .status
+        .success()
+    );
+    assert!(
+        env.run(
+            &["set", "alpha-note", "Always run an audit before shipping."],
+            None,
+        )
+        .status
+        .success()
+    );
+
+    let cli_out = env.run(&["search", "audit", "--json"], None);
+    assert!(cli_out.status.success());
+    let report: Value = serde_json::from_slice(&cli_out.stdout).unwrap();
+    assert_eq!(report["query"], "audit");
+    assert_eq!(report["total"], 5);
+    let names: Vec<&str> = report["results"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| r["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        names,
+        vec![
+            "audit",
+            "audit-rust",
+            "memory-guide",
+            "alpha-note",
+            "zeta-note",
+        ]
+    );
+    assert!(
+        report["results"][3]["snippet"]
+            .as_str()
+            .unwrap()
+            .contains("audit")
+    );
+
+    // Tag filter and limit work via CLI.
+    let filtered = env.run(
+        &["search", "audit", "--tag", "rust", "--limit", "1", "--json"],
+        None,
+    );
+    assert!(filtered.status.success());
+    let filtered_json: Value = serde_json::from_slice(&filtered.stdout).unwrap();
+    assert_eq!(filtered_json["total"], 2);
+    assert_eq!(filtered_json["results"].as_array().unwrap().len(), 1);
+    assert_eq!(filtered_json["results"][0]["name"], "audit-rust");
+
+    // Human-readable output works and empty/invalid arguments fail.
+    let human = env.run(&["search", "audit"], None);
+    assert!(human.status.success());
+    assert!(
+        String::from_utf8(human.stdout)
+            .unwrap()
+            .contains("1. audit")
+    );
+    assert!(!env.run(&["search"], None).status.success());
+    assert!(
+        !env.run(&["search", "audit", "--limit", "0"], None)
+            .status
+            .success()
+    );
+
+    // MCP prompt_search over stdio JSON-RPC matches CLI JSON report.
+    let session = [
+        r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"prompt_search","arguments":{"query":"audit"}}}"#,
+        r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"prompt_search","arguments":{"query":"audit","tag":"rust","limit":1}}}"#,
+        r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"prompt_search","arguments":{"query":""}}}"#,
+    ]
+    .join("\n")
+        + "\n";
+    let mcp_out = env.run(&["serve"], Some(&session));
+    assert!(mcp_out.status.success());
+    let responses: Vec<Value> = String::from_utf8(mcp_out.stdout)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(responses[0]["result"]["structuredContent"], report);
+    assert_eq!(responses[1]["result"]["structuredContent"], filtered_json);
+    assert_eq!(responses[2]["result"]["isError"], true);
+}
+
+#[test]
+fn cli_prune_backup_retention_dry_run_and_safety_bounds() {
+    let env = TempDir::new();
+
+    for i in 1..=6 {
+        assert!(
+            env.run(&["set", "review", &format!("Review version {i}.")], None)
+                .status
+                .success()
+        );
+    }
+    for i in 1..=3 {
+        assert!(
+            env.run(&["set", "notes", &format!("Notes version {i}.")], None)
+                .status
+                .success()
+        );
+    }
+
+    // Missing --keep or --keep 0 fails cleanly without mutating history.
+    assert!(!env.run(&["prune"], None).status.success());
+    let keep_zero = env.run(&["prune", "--keep", "0"], None);
+    assert!(!keep_zero.status.success());
+    assert!(
+        String::from_utf8(keep_zero.stderr)
+            .unwrap()
+            .contains("minimum backup retention")
+    );
+
+    let before_review_hist: Value =
+        serde_json::from_slice(&env.run(&["history", "review", "--json"], None).stdout).unwrap();
+    assert_eq!(before_review_hist["revisions"].as_array().unwrap().len(), 5);
+
+    // Dry run previews pruning without modifying any snapshots or active prompts.
+    let dry_out = env.run(&["prune", "--keep", "2", "--dry-run", "--json"], None);
+    assert!(dry_out.status.success());
+    let dry_report: Value = serde_json::from_slice(&dry_out.stdout).unwrap();
+    assert_eq!(dry_report["dry_run"], true);
+    assert_eq!(dry_report["keep"], 2);
+    assert_eq!(dry_report["prompts_scanned"], 2);
+    assert_eq!(dry_report["prompts_pruned"], 1);
+    assert_eq!(dry_report["total_pruned"], 3);
+    assert_eq!(dry_report["total_kept"], 4);
+
+    let still_review_hist: Value =
+        serde_json::from_slice(&env.run(&["history", "review", "--json"], None).stdout).unwrap();
+    assert_eq!(
+        still_review_hist["revisions"],
+        before_review_hist["revisions"]
+    );
+
+    // Apply prune and verify only oldest 3 snapshots were removed while active prompts stay intact.
+    let apply_out = env.run(&["prune", "--keep", "2", "--json"], None);
+    assert!(apply_out.status.success());
+    let apply_report: Value = serde_json::from_slice(&apply_out.stdout).unwrap();
+    assert_eq!(apply_report["dry_run"], false);
+    assert_eq!(apply_report["total_pruned"], 3);
+    assert_eq!(
+        apply_report["reclaimed_bytes"],
+        dry_report["reclaimed_bytes"]
+    );
+
+    let after_review_hist: Value =
+        serde_json::from_slice(&env.run(&["history", "review", "--json"], None).stdout).unwrap();
+    let kept_revs = after_review_hist["revisions"].as_array().unwrap();
+    assert_eq!(kept_revs.len(), 2);
+    assert_eq!(kept_revs[0], before_review_hist["revisions"][0]);
+    assert_eq!(kept_revs[1], before_review_hist["revisions"][1]);
+
+    // Active prompts remain untouched and doctor reports healthy store.
+    assert_eq!(
+        String::from_utf8(env.run(&["get", "review"], None).stdout).unwrap(),
+        "Review version 6.\n"
+    );
+    assert_eq!(
+        String::from_utf8(env.run(&["get", "notes"], None).stdout).unwrap(),
+        "Notes version 3.\n"
+    );
+    assert!(env.run(&["doctor"], None).status.success());
 }
