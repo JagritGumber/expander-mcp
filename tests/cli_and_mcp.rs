@@ -547,3 +547,146 @@ fn cli_and_mcp_list_search_prefix_and_cursor_pagination() {
     );
     assert_eq!(responses[3]["error"]["code"], -32602);
 }
+
+#[test]
+fn cli_export_and_import_bundle_with_dry_run_and_conflict_modes() {
+    let source = TempDir::new();
+    let target = TempDir::new();
+
+    assert!(
+        source
+            .run(&["set", "code-review", "Review {{FILE}} carefully."], None)
+            .status
+            .success()
+    );
+    assert!(
+        source
+            .run(&["set", "code-test", "Write tests for $1."], None)
+            .status
+            .success()
+    );
+    assert!(
+        source
+            .run(&["set", "notes-daily", "Summarize today."], None)
+            .status
+            .success()
+    );
+
+    // Export filtered subset to stdout.
+    let exported_stdout = source.run(&["export", "--prefix", "code-"], None);
+    assert!(exported_stdout.status.success());
+    let bundle_text = String::from_utf8(exported_stdout.stdout).unwrap();
+    let bundle_json: Value = serde_json::from_str(&bundle_text).unwrap();
+    assert_eq!(bundle_json["format"], "expander-mcp-bundle");
+    assert_eq!(bundle_json["version"], 1);
+    assert_eq!(bundle_json["prompts"].as_array().unwrap().len(), 2);
+
+    // Also export full library to a file.
+    let bundle_file = target.0.join("exported-bundle.json");
+    let export_file = source.run(&["export", "--output", bundle_file.to_str().unwrap()], None);
+    assert!(export_file.status.success());
+    assert!(bundle_file.is_file());
+
+    // Pre-populate target with a conflicting prompt.
+    assert!(
+        target
+            .run(&["set", "code-review", "Local original review."], None)
+            .status
+            .success()
+    );
+
+    // Default conflict mode (fail) aborts before importing anything.
+    let fail_import = target.run(&["import"], Some(&bundle_text));
+    assert!(!fail_import.status.success());
+    assert!(
+        String::from_utf8(fail_import.stderr)
+            .unwrap()
+            .contains("code-review")
+    );
+    assert!(!target.run(&["get", "code-test"], None).status.success());
+
+    // Dry-run with skip plans changes without writing.
+    let dry_skip = target.run(
+        &["import", "--on-conflict=skip", "--dry-run", "--json"],
+        Some(&bundle_text),
+    );
+    assert!(dry_skip.status.success());
+    let dry_report: Value = serde_json::from_slice(&dry_skip.stdout).unwrap();
+    assert_eq!(dry_report["dry_run"], true);
+    assert_eq!(dry_report["imported"], 1);
+    assert_eq!(dry_report["skipped"], 1);
+    assert_eq!(dry_report["overwritten"], 0);
+    assert!(!target.run(&["get", "code-test"], None).status.success());
+
+    // Real import with skip keeps local prompt and adds missing one.
+    let skip_import = target.run(
+        &["import", "--on-conflict", "skip", "--json"],
+        Some(&bundle_text),
+    );
+    assert!(skip_import.status.success());
+    let skip_report: Value = serde_json::from_slice(&skip_import.stdout).unwrap();
+    assert_eq!(skip_report["imported"], 1);
+    assert_eq!(skip_report["skipped"], 1);
+    assert_eq!(
+        String::from_utf8(target.run(&["get", "code-review"], None).stdout).unwrap(),
+        "Local original review.\n"
+    );
+    assert_eq!(
+        String::from_utf8(target.run(&["get", "code-test", "auth"], None).stdout).unwrap(),
+        "Write tests for auth.\n"
+    );
+
+    // Import full bundle file with overwrite replaces existing and backs up previous content.
+    let overwrite_import = target.run(
+        &[
+            "import",
+            bundle_file.to_str().unwrap(),
+            "--on-conflict",
+            "overwrite",
+            "--json",
+        ],
+        None,
+    );
+    assert!(overwrite_import.status.success());
+    let overwrite_report: Value = serde_json::from_slice(&overwrite_import.stdout).unwrap();
+    assert_eq!(overwrite_report["imported"], 1);
+    assert_eq!(overwrite_report["overwritten"], 2);
+    assert_eq!(overwrite_report["skipped"], 0);
+    assert_eq!(
+        String::from_utf8(
+            target
+                .run(&["get", "code-review", "FILE=a.rs"], None)
+                .stdout
+        )
+        .unwrap(),
+        "Review a.rs carefully.\n"
+    );
+    assert_eq!(
+        String::from_utf8(target.run(&["get", "notes-daily"], None).stdout).unwrap(),
+        "Summarize today.\n"
+    );
+
+    // Overwritten prompt can still be rolled back via restore!
+    assert!(
+        target
+            .run(&["restore", "code-review"], None)
+            .status
+            .success()
+    );
+    assert_eq!(
+        String::from_utf8(target.run(&["get", "code-review"], None).stdout).unwrap(),
+        "Local original review.\n"
+    );
+
+    // Invalid export/import flags fail cleanly.
+    for bad in [
+        &["export", "unexpected"][..],
+        &["import", "--on-conflict", "merge"][..],
+        &["import", "--unknown"][..],
+    ] {
+        assert!(
+            !target.run(bad, Some("{}")).status.success(),
+            "expected failure for {bad:?}"
+        );
+    }
+}

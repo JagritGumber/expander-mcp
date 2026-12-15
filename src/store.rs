@@ -175,6 +175,13 @@ impl PromptStore {
             .map_err(|_| format!("prompt '{name}' is corrupted (not valid UTF-8)"))
     }
 
+    pub fn exists(&self, name: &str) -> Result<bool, String> {
+        validate_name(name)?;
+        let path = self.path_for(name);
+        ensure_not_symlink(&path, &format!("prompt '{name}'"))?;
+        Ok(path.is_file())
+    }
+
     #[cfg(test)]
     pub fn list(&self) -> Result<Vec<PromptSummary>, String> {
         Ok(self
@@ -592,9 +599,11 @@ impl PromptStore {
 }
 
 pub fn write_atomic(destination: &Path, bytes: &[u8]) -> Result<(), String> {
-    let parent = destination
-        .parent()
-        .ok_or_else(|| format!("invalid file path: {}", destination.display()))?;
+    let parent = match destination.parent() {
+        Some(path) if !path.as_os_str().is_empty() => path,
+        Some(_) => Path::new("."),
+        None => return Err(format!("invalid file path: {}", destination.display())),
+    };
     fs::create_dir_all(parent)
         .map_err(|error| format!("could not create {}: {error}", parent.display()))?;
 

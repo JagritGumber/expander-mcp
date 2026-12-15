@@ -1,3 +1,4 @@
+mod bundle;
 mod mcp;
 mod setup;
 mod store;
@@ -6,9 +7,12 @@ mod template;
 use serde_json::json;
 use std::collections::HashMap;
 use std::env;
+use std::fs;
 use std::io::{self, Read};
+use std::path::Path;
 use std::process::ExitCode;
 
+use bundle::ConflictMode;
 use store::{ListQuery, PromptStore};
 
 fn main() -> ExitCode {
@@ -40,6 +44,8 @@ fn run() -> Result<(), String> {
         "list" | "ls" => cli_list(&rest),
         "history" => cli_history(&rest),
         "restore" => cli_restore(&rest),
+        "export" => cli_export(&rest),
+        "import" => cli_import(&rest),
         "delete" | "remove" | "rm" => cli_delete(&rest),
         "path" => {
             if !rest.is_empty() {
@@ -401,6 +407,161 @@ fn cli_restore(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+fn cli_export(args: &[String]) -> Result<(), String> {
+    let mut output_path: Option<String> = None;
+    let mut prefix: Option<String> = None;
+    let mut query: Option<String> = None;
+
+    let mut index = 0;
+    while index < args.len() {
+        let arg = args[index].as_str();
+        if arg == "--output" || arg == "-o" {
+            output_path = Some(take_flag_value(arg, args.get(index + 1))?.to_string());
+            index += 2;
+        } else if let Some(value) = arg.strip_prefix("--output=") {
+            output_path = Some(require_non_empty_value("--output", value)?.to_string());
+            index += 1;
+        } else if arg == "--prefix" {
+            prefix = Some(take_flag_value("--prefix", args.get(index + 1))?.to_string());
+            index += 2;
+        } else if let Some(value) = arg.strip_prefix("--prefix=") {
+            prefix = Some(require_non_empty_value("--prefix", value)?.to_string());
+            index += 1;
+        } else if arg == "--query" {
+            query = Some(take_flag_value("--query", args.get(index + 1))?.to_string());
+            index += 2;
+        } else if let Some(value) = arg.strip_prefix("--query=") {
+            query = Some(require_non_empty_value("--query", value)?.to_string());
+            index += 1;
+        } else {
+            return Err(
+                "usage: expander-mcp export [--output <path>] [--prefix <p>] [--query <q>]".into(),
+            );
+        }
+    }
+
+    let store = PromptStore::from_environment()?;
+    let exported = bundle::export_bundle(&store, prefix.as_deref(), query.as_deref())?;
+    let mut encoded = serde_json::to_string_pretty(&exported)
+        .map_err(|error| format!("could not encode export bundle: {error}"))?;
+    encoded.push('\n');
+
+    if let Some(path_str) = output_path {
+        let destination = Path::new(&path_str);
+        if let Ok(meta) = fs::symlink_metadata(destination) {
+            if meta.file_type().is_symlink() {
+                return Err(format!(
+                    "export destination '{}' cannot be a symbolic link",
+                    destination.display()
+                ));
+            }
+        }
+        store::write_atomic(destination, encoded.as_bytes())?;
+        println!(
+            "Exported {} prompt(s) to {}.",
+            exported.prompts.len(),
+            destination.display()
+        );
+    } else {
+        print!("{encoded}");
+    }
+    Ok(())
+}
+
+fn cli_import(args: &[String]) -> Result<(), String> {
+    let mut input_path: Option<String> = None;
+    let mut conflict_mode = ConflictMode::Fail;
+    let mut dry_run = false;
+    let mut as_json = false;
+
+    let mut index = 0;
+    while index < args.len() {
+        let arg = args[index].as_str();
+        if arg == "--dry-run" {
+            dry_run = true;
+            index += 1;
+        } else if arg == "--json" {
+            as_json = true;
+            index += 1;
+        } else if arg == "--on-conflict" {
+            let value = take_flag_value("--on-conflict", args.get(index + 1))?;
+            conflict_mode = ConflictMode::parse(value)?;
+            index += 2;
+        } else if let Some(value) = arg.strip_prefix("--on-conflict=") {
+            conflict_mode = ConflictMode::parse(require_non_empty_value("--on-conflict", value)?)?;
+            index += 1;
+        } else if arg == "--input" || arg == "-i" {
+            if input_path.is_some() {
+                return Err("only one import input path may be specified".into());
+            }
+            input_path = Some(take_flag_value(arg, args.get(index + 1))?.to_string());
+            index += 2;
+        } else if let Some(value) = arg.strip_prefix("--input=") {
+            if input_path.is_some() {
+                return Err("only one import input path may be specified".into());
+            }
+            input_path = Some(require_non_empty_value("--input", value)?.to_string());
+            index += 1;
+        } else if arg == "-" || !arg.starts_with('-') {
+            if input_path.is_some() {
+                return Err(
+                    "usage: expander-mcp import [<path>] [--on-conflict skip|overwrite|fail] [--dry-run] [--json]"
+                        .into(),
+                );
+            }
+            input_path = Some(arg.to_string());
+            index += 1;
+        } else {
+            return Err(format!("unknown argument '{arg}' for import"));
+        }
+    }
+
+    let raw_json = match input_path.as_deref() {
+        None | Some("-") => {
+            let mut buffer = String::new();
+            io::stdin()
+                .read_to_string(&mut buffer)
+                .map_err(|error| format!("could not read bundle from stdin: {error}"))?;
+            buffer
+        }
+        Some(path_str) => {
+            let source = Path::new(path_str);
+            if let Ok(meta) = fs::symlink_metadata(source) {
+                if meta.file_type().is_symlink() {
+                    return Err(format!(
+                        "import source '{}' cannot be a symbolic link",
+                        source.display()
+                    ));
+                }
+            }
+            fs::read_to_string(source)
+                .map_err(|error| format!("could not read {}: {error}", source.display()))?
+        }
+    };
+
+    let store = PromptStore::from_environment()?;
+    let report = bundle::import_bundle(&store, &raw_json, conflict_mode, dry_run)?;
+
+    if as_json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&report)
+                .map_err(|error| format!("could not encode import report: {error}"))?
+        );
+    } else if report.dry_run {
+        println!(
+            "Dry run (on-conflict={}): {} to import, {} to overwrite, {} to skip.",
+            report.conflict_mode, report.imported, report.overwritten, report.skipped
+        );
+    } else {
+        println!(
+            "Imported {}, overwritten {}, skipped {}.",
+            report.imported, report.overwritten, report.skipped
+        );
+    }
+    Ok(())
+}
+
 fn take_flag_value<'a>(flag: &str, value: Option<&'a String>) -> Result<&'a str, String> {
     let Some(raw) = value.map(String::as_str) else {
         return Err(format!("missing value for {flag}"));
@@ -444,6 +605,8 @@ fn print_help() {
            expander-mcp list [options]        List, search, or paginate saved prompts\n\
            expander-mcp history <name>        List saved backup revisions for a prompt\n\
            expander-mcp restore <name>        Restore a prompt from backup history\n\
+           expander-mcp export [options]      Export prompts as a JSON bundle\n\
+           expander-mcp import [path] [opts]  Import prompts from a JSON bundle\n\
            expander-mcp delete <name>         Delete a prompt\n\
            expander-mcp path                  Print the prompt directory\n\
            expander-mcp serve                 Run the stdio MCP server\n\n\
