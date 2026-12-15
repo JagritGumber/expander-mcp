@@ -1226,3 +1226,459 @@ fn cli_doctor_diagnostics_read_only_corrupt_files_symlinks_and_client_configs() 
     );
     assert!(!env.run(&["doctor", "--unknown"], None).status.success());
 }
+
+#[test]
+fn cli_and_mcp_prompt_includes_nesting_cycles_depth_and_escaping() {
+    let env = TempDir::new();
+
+    // Nested includes with frontmatter stripped, shared defaults, diamond reuse, and escaping.
+    assert!(
+        env.run(
+            &[
+                "set",
+                "footer",
+                "--tag",
+                "shared",
+                "--description",
+                "Shared footer",
+                "Output format: {{FORMAT=markdown}}."
+            ],
+            None
+        )
+        .status
+        .success()
+    );
+    assert!(
+        env.run(
+            &["set", "header", "Target: {{FILE}} ($1).\n{{> footer}}"],
+            None
+        )
+        .status
+        .success()
+    );
+    assert!(
+        env.run(
+            &[
+                "set",
+                "review",
+                "{{> header}}\nFocus: {{focus|security}}.\nAgain: {{> footer}}\nEscaped: \\{{> footer}}"
+            ],
+            None
+        )
+        .status
+        .success()
+    );
+
+    // show lists direct includes.
+    let show = env.run(&["show", "review"], None);
+    assert!(show.status.success());
+    let show_text = String::from_utf8(show.stdout).unwrap();
+    assert!(show_text.contains("Includes: header, footer"));
+
+    // CLI expand resolves nested/diamond includes, strips frontmatter, and honors escaping.
+    let expanded = env.run(
+        &[
+            "expand",
+            "review",
+            "alpha",
+            "FILE=src/lib.rs",
+            "focus=correctness",
+        ],
+        None,
+    );
+    assert!(expanded.status.success());
+    assert_eq!(
+        String::from_utf8(expanded.stdout).unwrap(),
+        "Target: src/lib.rs (alpha).\nOutput format: markdown.\nFocus: correctness.\nAgain: Output format: markdown.\nEscaped: {{> footer}}\n"
+    );
+
+    // Single-pass safety: argument value containing an include directive is never expanded.
+    let injected = env.run(&["get", "header", "arg1", "FILE={{> footer}}"], None);
+    assert!(injected.status.success());
+    assert_eq!(
+        String::from_utf8(injected.stdout).unwrap(),
+        "Target: {{> footer}} (arg1).\nOutput format: markdown.\n"
+    );
+
+    // Cycle detection (self and multi-hop).
+    assert!(
+        env.run(&["set", "cyc-self", "Self {{> cyc-self}}"], None)
+            .status
+            .success()
+    );
+    assert!(
+        env.run(&["set", "cyc-a", "A {{> cyc-b}}"], None)
+            .status
+            .success()
+    );
+    assert!(
+        env.run(&["set", "cyc-b", "B {{> cyc-c}}"], None)
+            .status
+            .success()
+    );
+    assert!(
+        env.run(&["set", "cyc-c", "C {{> cyc-a}}"], None)
+            .status
+            .success()
+    );
+
+    let self_err = env.run(&["get", "cyc-self"], None);
+    assert!(!self_err.status.success());
+    assert!(
+        String::from_utf8(self_err.stderr)
+            .unwrap()
+            .contains("include cycle detected: cyc-self -> cyc-self")
+    );
+
+    let chain_err = env.run(&["get", "cyc-a"], None);
+    assert!(!chain_err.status.success());
+    assert!(
+        String::from_utf8(chain_err.stderr)
+            .unwrap()
+            .contains("include cycle detected: cyc-a -> cyc-b -> cyc-c -> cyc-a")
+    );
+
+    // Bounded recursion depth (> 8 fails cleanly).
+    for idx in 0..=9 {
+        let name = format!("depth-{idx}");
+        let body = if idx < 9 {
+            format!("D{idx} {{{{> depth-{}}}}}", idx + 1)
+        } else {
+            "END".to_string()
+        };
+        assert!(env.run(&["set", &name, &body], None).status.success());
+    }
+    assert!(env.run(&["get", "depth-1"], None).status.success());
+    let deep_err = env.run(&["get", "depth-0"], None);
+    assert!(!deep_err.status.success());
+    assert!(
+        String::from_utf8(deep_err.stderr)
+            .unwrap()
+            .contains("maximum include depth (8) exceeded")
+    );
+
+    // MCP stdio session verifying expand_prompt, get_prompt, prompts/list, prompts/get, and cycle errors.
+    let session = [
+        r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"get_prompt","arguments":{"name":"review"}}}"#,
+        r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"expand_prompt","arguments":{"name":"review","arguments":"beta FILE=src/main.rs FORMAT=json"}}}"#,
+        r#"{"jsonrpc":"2.0","id":3,"method":"prompts/get","params":{"name":"review","arguments":{"arguments":"gamma","FILE":"src/mcp.rs"}}}"#,
+        r#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"expand_prompt","arguments":{"name":"cyc-a"}}}"#,
+        r#"{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"expand_prompt","arguments":{"name":"depth-0"}}}"#,
+    ]
+    .join("\n")
+        + "\n";
+    let mcp_out = env.run(&["serve"], Some(&session));
+    assert!(mcp_out.status.success());
+    let responses: Vec<Value> = String::from_utf8(mcp_out.stdout)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+
+    assert_eq!(
+        responses[0]["result"]["structuredContent"]["includes"],
+        json!(["header", "footer"])
+    );
+    assert_eq!(
+        responses[1]["result"]["content"][0]["text"],
+        "Target: src/main.rs (beta).\nOutput format: json.\nFocus: security.\nAgain: Output format: json.\nEscaped: {{> footer}}"
+    );
+    assert_eq!(
+        responses[2]["result"]["messages"][0]["content"]["text"],
+        "Target: src/mcp.rs (gamma).\nOutput format: markdown.\nFocus: security.\nAgain: Output format: markdown.\nEscaped: {{> footer}}"
+    );
+    assert_eq!(responses[3]["result"]["isError"], true);
+    assert!(
+        responses[3]["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("include cycle detected")
+    );
+    assert_eq!(responses[4]["result"]["isError"], true);
+    assert!(
+        responses[4]["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("maximum include depth")
+    );
+}
+
+#[test]
+fn cli_and_mcp_rename_and_copy_with_collision_and_symlink_guards() {
+    let env = TempDir::new();
+
+    assert!(
+        env.run(
+            &[
+                "set",
+                "base",
+                "--tag",
+                "rust",
+                "--description",
+                "Base template",
+                "Version one {{FILE}}."
+            ],
+            None
+        )
+        .status
+        .success()
+    );
+    assert!(
+        env.run(
+            &[
+                "set",
+                "base",
+                "--tag",
+                "rust",
+                "--description",
+                "Base template",
+                "Version two {{FILE}}."
+            ],
+            None
+        )
+        .status
+        .success()
+    );
+
+    // Copy preserves metadata and leaves source intact.
+    let copied = env.run(&["copy", "base", "cloned", "--json"], None);
+    assert!(copied.status.success());
+    let copy_json: Value = serde_json::from_slice(&copied.stdout).unwrap();
+    assert_eq!(copy_json["from"], "base");
+    assert_eq!(copy_json["to"], "cloned");
+    assert_eq!(copy_json["overwritten"], false);
+    assert!(
+        env.run(&["get", "base", "FILE=a.rs"], None)
+            .status
+            .success()
+    );
+    assert_eq!(
+        String::from_utf8(env.run(&["get", "cloned", "FILE=a.rs"], None).stdout).unwrap(),
+        "Version two a.rs.\n"
+    );
+
+    // Collision refused without --force.
+    assert!(!env.run(&["cp", "base", "cloned"], None).status.success());
+    assert!(!env.run(&["mv", "base", "cloned"], None).status.success());
+
+    // Modify cloned and overwrite via copy --force; previous cloned content is backed up and restorable.
+    assert!(
+        env.run(&["set", "cloned", "Custom clone body."], None)
+            .status
+            .success()
+    );
+    let forced_copy = env.run(&["copy", "base", "cloned", "--force"], None);
+    assert!(forced_copy.status.success());
+    assert!(
+        String::from_utf8(forced_copy.stdout)
+            .unwrap()
+            .contains("replaced existing 'cloned'")
+    );
+    assert!(env.run(&["restore", "cloned"], None).status.success());
+    assert_eq!(
+        String::from_utf8(env.run(&["get", "cloned"], None).stdout).unwrap(),
+        "Custom clone body.\n"
+    );
+
+    // Rename migrates history and removes source.
+    let renamed = env.run(&["rename", "base", "moved", "--json"], None);
+    assert!(renamed.status.success());
+    let rename_json: Value = serde_json::from_slice(&renamed.stdout).unwrap();
+    assert_eq!(rename_json["from"], "base");
+    assert_eq!(rename_json["to"], "moved");
+    assert_eq!(rename_json["moved_history_revisions"], 1);
+    assert!(!env.run(&["get", "base"], None).status.success());
+    let hist = env.run(&["history", "moved", "--json"], None);
+    let hist_json: Value = serde_json::from_slice(&hist.stdout).unwrap();
+    assert_eq!(hist_json["revisions"].as_array().unwrap().len(), 1);
+
+    // Invalid invocations fail cleanly.
+    for bad in [
+        &["rename", "moved"][..],
+        &["rename", "moved", "moved"][..],
+        &["copy", "moved", "../escape"][..],
+        &["copy", "moved", "other", "--bogus"][..],
+    ] {
+        assert!(
+            !env.run(bad, None).status.success(),
+            "expected failure for {bad:?}"
+        );
+    }
+
+    // Unix symlink guard on destination and source.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+        let outside = env.0.join("outside.txt");
+        fs::write(&outside, "immutable").unwrap();
+        symlink(&outside, env.0.join("sym-target.md")).unwrap();
+        assert!(
+            !env.run(&["copy", "moved", "sym-target", "--force"], None)
+                .status
+                .success()
+        );
+        assert!(
+            !env.run(&["rename", "moved", "sym-target", "--force"], None)
+                .status
+                .success()
+        );
+        assert_eq!(fs::read_to_string(&outside).unwrap(), "immutable");
+        assert!(
+            env.run(&["get", "moved", "FILE=a.rs"], None)
+                .status
+                .success()
+        );
+    }
+
+    // MCP copy_prompt and rename_prompt over stdio JSON-RPC.
+    let session = [
+        r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"copy_prompt","arguments":{"from":"moved","to":"mcp-copy"}}}"#,
+        r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"copy_prompt","arguments":{"from":"moved","to":"mcp-copy"}}}"#,
+        r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"rename_prompt","arguments":{"from":"mcp-copy","to":"mcp-final","overwrite":false}}}"#,
+        r#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"rename_prompt","arguments":{"from":"mcp-final","to":"cloned","overwrite":true}}}"#,
+    ]
+    .join("\n")
+        + "\n";
+    let mcp_out = env.run(&["serve"], Some(&session));
+    assert!(mcp_out.status.success());
+    let responses: Vec<Value> = String::from_utf8(mcp_out.stdout)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(responses[0]["result"]["structuredContent"]["copied"], true);
+    assert_eq!(responses[1]["result"]["isError"], true);
+    assert_eq!(responses[2]["result"]["structuredContent"]["renamed"], true);
+    assert_eq!(
+        responses[3]["result"]["structuredContent"]["overwritten"],
+        true
+    );
+}
+
+#[test]
+fn cli_and_mcp_template_introspection() {
+    let env = TempDir::new();
+
+    assert!(
+        env.run(&["set", "shared", "Use {{env|staging}} and $2."], None)
+            .status
+            .success()
+    );
+    assert!(
+        env.run(
+            &[
+                "set",
+                "audit",
+                "--tag",
+                "rust",
+                "--tag",
+                "security",
+                "--description",
+                "Audit workflow",
+                "v1 {{FILE}}"
+            ],
+            None
+        )
+        .status
+        .success()
+    );
+    assert!(
+        env.run(
+            &[
+                "set",
+                "audit",
+                "--tag",
+                "rust",
+                "--tag",
+                "security",
+                "--description",
+                "Audit workflow",
+                "Check {{FILE: path}} with $1 and $ARGUMENTS.\n{{> shared}}\nFocus: {{FOCUS=safety}}."
+            ],
+            None
+        )
+        .status
+        .success()
+    );
+
+    let json_out = env.run(&["inspect", "audit", "--json"], None);
+    assert!(json_out.status.success());
+    let report: Value = serde_json::from_slice(&json_out.stdout).unwrap();
+    assert_eq!(report["name"], "audit");
+    assert_eq!(report["description"], "Audit workflow");
+    assert_eq!(report["tags"], json!(["rust", "security"]));
+    assert_eq!(report["positional_arg_count"], 2);
+    assert_eq!(report["uses_all_arguments"], true);
+    assert_eq!(report["includes"], json!(["shared"]));
+    assert_eq!(report["missing_includes"], json!([]));
+    assert!(report.get("include_error").is_none());
+    assert_eq!(report["backup_history_count"], 1);
+    assert_eq!(
+        report["defaults"],
+        json!({"FOCUS": "safety", "env": "staging"})
+    );
+    assert_eq!(report["named_variables"].as_array().unwrap().len(), 3);
+
+    // Human-readable output also works and rejects invalid CLI flags.
+    let human = env.run(&["inspect", "audit"], None);
+    assert!(human.status.success());
+    let human_text = String::from_utf8(human.stdout).unwrap();
+    assert!(human_text.contains("Prompt: audit"));
+    assert!(human_text.contains("Backup history: 1 revision(s)"));
+    assert!(!env.run(&["inspect"], None).status.success());
+    assert!(
+        !env.run(&["inspect", "audit", "--bogus"], None)
+            .status
+            .success()
+    );
+
+    // MCP prompt_inspect over stdio JSON-RPC.
+    let session = [
+        r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"prompt_inspect","arguments":{"name":"audit"}}}"#,
+        r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"prompt_inspect","arguments":{"name":"missing"}}}"#,
+    ]
+    .join("\n")
+        + "\n";
+    let mcp_out = env.run(&["serve"], Some(&session));
+    assert!(mcp_out.status.success());
+    let responses: Vec<Value> = String::from_utf8(mcp_out.stdout)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(responses[0]["result"]["structuredContent"], report);
+    assert_eq!(responses[1]["result"]["isError"], true);
+}
+
+#[test]
+fn cli_completions_for_bash_zsh_and_fish() {
+    let env = TempDir::new();
+
+    for (shell, marker) in [
+        ("bash", "complete -F _expander_mcp_completions expander-mcp"),
+        ("zsh", "#compdef expander-mcp"),
+        ("fish", "complete -c expander-mcp -f"),
+    ] {
+        let first = env.run(&["completions", shell], None);
+        let second = env.run(&["completions", shell], None);
+        assert!(first.status.success(), "completions failed for {shell}");
+        assert_eq!(first.stdout, second.stdout, "non-deterministic {shell}");
+        let script = String::from_utf8(first.stdout).unwrap();
+        assert!(script.contains(marker));
+        assert!(script.contains("inspect"));
+        assert!(script.contains("rename"));
+        assert!(script.contains("copy"));
+        assert!(script.contains("completions"));
+    }
+
+    for bad in [
+        &["completions"][..],
+        &["completions", "nushell"][..],
+        &["completions", "bash", "extra"][..],
+    ] {
+        assert!(
+            !env.run(bad, None).status.success(),
+            "expected failure for {bad:?}"
+        );
+    }
+}
