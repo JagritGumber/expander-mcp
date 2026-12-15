@@ -1,6 +1,7 @@
 use crate::bundle::{ConflictMode, export_bundle, import_bundle};
+use crate::diff::{self, DiffOp};
 use crate::mcp;
-use crate::store::{self, PromptStore};
+use crate::store::{self, PromptMetadata, PromptStore};
 use crate::template;
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
@@ -61,6 +62,17 @@ const TEMPLATE_ATOMS: &[&str] = &[
     "{{FILE=a=b: hint text}}",
     "{{FOCUS: security or perf}}",
     "{{EMPTY=}}",
+    "{{env|staging}}",
+    "{{url|http://localhost:8080}}",
+    "{{opt|}}",
+    "{{pat|a|b}}",
+    "\\{{FILE}}",
+    "\\{{env|staging}}",
+    "\\\\{{env|staging}}",
+    "\\$1",
+    "\\$ARGUMENTS",
+    "{{123|bad}}",
+    "{{args|bad}}",
     "{{lower}}",
     "{{ spaced }}",
     "{{#each items}}",
@@ -141,6 +153,7 @@ fn fuzz_template_parsing_escaping_utf8_and_single_pass_invariants() {
 
         let blanks = template::placeholders(&prompt);
         let _positional = template::positional(&prompt);
+        let _issues = template::validate_template(&prompt);
         let expansion = template::expand(&prompt, &args);
 
         // Invariant 1: Placeholder names are unique.
@@ -311,6 +324,10 @@ fn fuzz_jsonrpc_framing_and_malformed_input_recovery() {
         "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"prompt_history\",\"arguments\":{\"name\":\"x\",\"limit\":0}}}",
         "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"prompts/list\",\"params\":{\"cursor\":\"../evil\"}}",
         "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"prompts/list\",\"params\":{\"limit\":-5}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"prompts/list\",\"params\":{\"tags\":\"bad\"}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"prompts/list\",\"params\":{\"tag\":\"bad tag\"}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"prompt_diff\",\"arguments\":{\"name\":\"probe\",\"context\":-1}}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"prompt_diff\",\"arguments\":{\"name\":\"probe\",\"revision\":\"../evil\"}}}",
         "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"prompts/get\",\"params\":{\"name\":\"missing\",\"arguments\":{\"A\":123}}}",
         "not json 🦀 漢字 \t \u{0000}",
         "   ",
@@ -321,11 +338,15 @@ fn fuzz_jsonrpc_framing_and_malformed_input_recovery() {
     let mut expected_valid_ids = Vec::new();
     let mut next_valid_id = 10_000_i64;
 
-    // Seed one saved prompt so interleaved reads/expands work.
+    // Seed one saved prompt with a backup revision and tags so reads, diffs, and tag filters work.
     stream.push_str(
-        "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"set_prompt\",\"arguments\":{\"name\":\"probe\",\"prompt\":\"Check {{ITEM}} 🦀\"}}}\n",
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"set_prompt\",\"arguments\":{\"name\":\"probe\",\"prompt\":\"Check {{ITEM}} v1 🦀\",\"tags\":[\"rust\",\"fuzz\"]}}}\n",
     );
     expected_valid_ids.push(1);
+    stream.push_str(
+        "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"set_prompt\",\"arguments\":{\"name\":\"probe\",\"prompt\":\"Check {{ITEM}} {{env|prod}} 🦀\",\"tags\":[\"rust\",\"fuzz\"]}}}\n",
+    );
+    expected_valid_ids.push(2);
 
     for step in 0..800 {
         let mode = rng.range(10);
@@ -352,12 +373,17 @@ fn fuzz_jsonrpc_framing_and_malformed_input_recovery() {
             let id = next_valid_id;
             next_valid_id += 1;
             expected_valid_ids.push(id);
-            let req = match step % 3 {
+            let req = match step % 4 {
                 0 => json!({"jsonrpc":"2.0","id":id,"method":"ping"}),
                 1 => {
                     json!({"jsonrpc":"2.0","id":id,"method":"tools/call","params":{"name":"expand_prompt","arguments":{"name":"probe","arguments":"ITEM=ok"}}})
                 }
-                _ => json!({"jsonrpc":"2.0","id":id,"method":"prompts/list","params":{"limit":5}}),
+                2 => {
+                    json!({"jsonrpc":"2.0","id":id,"method":"tools/call","params":{"name":"prompt_diff","arguments":{"name":"probe"}}})
+                }
+                _ => {
+                    json!({"jsonrpc":"2.0","id":id,"method":"prompts/list","params":{"tag":"rust","limit":5}})
+                }
             };
             stream.push_str(&req.to_string());
             stream.push('\n');
@@ -443,5 +469,172 @@ fn fuzz_bundle_roundtrip_and_malformed_bundle_safety() {
     assert_eq!(target.0.list().unwrap().len(), 40);
     for (name, content) in &expected {
         assert_eq!(&target.0.get(name).unwrap(), content);
+    }
+}
+
+#[test]
+fn fuzz_frontmatter_tags_metadata_roundtrip() {
+    let mut rng = Rng::new(0x1234_abcd_5678_ef90);
+    let tag_pool = [
+        "rust",
+        "RUST",
+        "Security",
+        "code-review",
+        "team/backend",
+        "team/infra",
+        "v2_beta",
+        "0day",
+        "ops",
+        "docs",
+        "perf",
+        "qa",
+    ];
+    let desc_pool = [
+        None,
+        Some("Simple summary"),
+        Some("Summary: with colon and #hash"),
+        Some("Quotes \"double\" and 'single' 🦀"),
+        Some("- leading dash summary"),
+        Some("[bracketed] summary"),
+    ];
+    let body_prefixes = [
+        "",
+        "---\nHorizontal rule first\n---\n",
+        "\n\nLeading newlines\n",
+        "Check {{file|src/main.rs}} and \\{{escaped}}.\n",
+    ];
+
+    for _ in 0..400 {
+        let tag_count = rng.range(7);
+        let mut tags = Vec::with_capacity(tag_count);
+        for _ in 0..tag_count {
+            tags.push((*rng.pick(&tag_pool)).to_string());
+        }
+        let description = (*rng.pick(&desc_pool)).map(str::to_string);
+        let mut body = (*rng.pick(&body_prefixes)).to_string();
+        body.push_str(&random_prompt(&mut rng, 10));
+        body.push_str(" body-end");
+
+        let meta = PromptMetadata {
+            tags: tags.clone(),
+            description: description.clone(),
+        };
+        let formatted = store::format_document(&body, &meta).unwrap();
+        let parsed = store::parse_document(&formatted);
+
+        let expected_tags = store::normalize_tags(&tags).unwrap();
+        assert_eq!(
+            parsed.body, body,
+            "body mismatch for formatted={formatted:?}"
+        );
+        assert_eq!(parsed.metadata.tags, expected_tags);
+        assert_eq!(parsed.metadata.description, description);
+
+        // Re-formatting parsed output is idempotent.
+        let reformatted = store::format_document(&parsed.body, &parsed.metadata).unwrap();
+        assert_eq!(reformatted, formatted);
+    }
+}
+
+#[test]
+fn fuzz_diff_myers_reconstruction_and_symmetry_invariants() {
+    let mut rng = Rng::new(0xcafe_babe_7777_3333);
+    let line_vocab = [
+        "alpha",
+        "beta",
+        "gamma",
+        "delta",
+        "Review {{file|src/lib.rs}}",
+        "🦀 rust line",
+        "漢字 line",
+        "",
+        "  indented line",
+        "--- separator",
+        "+++ header-like",
+        "@@ fake hunk @@",
+    ];
+
+    for _ in 0..600 {
+        let len_a = rng.range(36);
+        let len_b = rng.range(36);
+        let mut a_lines = Vec::with_capacity(len_a);
+        for _ in 0..len_a {
+            a_lines.push(*rng.pick(&line_vocab));
+        }
+        let mut b_lines = Vec::with_capacity(len_b);
+        for _ in 0..len_b {
+            b_lines.push(*rng.pick(&line_vocab));
+        }
+
+        // Invariant 1: Diff edit script reconstructs both old and new line sequences exactly.
+        let ops = diff::diff_lines(&a_lines, &b_lines);
+        let reconstructed_a: Vec<&str> = ops
+            .iter()
+            .filter_map(|op| match op {
+                DiffOp::Equal(l) | DiffOp::Delete(l) => Some(*l),
+                DiffOp::Insert(_) => None,
+            })
+            .collect();
+        let reconstructed_b: Vec<&str> = ops
+            .iter()
+            .filter_map(|op| match op {
+                DiffOp::Equal(l) | DiffOp::Insert(l) => Some(*l),
+                DiffOp::Delete(_) => None,
+            })
+            .collect();
+        assert_eq!(reconstructed_a, a_lines);
+        assert_eq!(reconstructed_b, b_lines);
+
+        // Invariant 2: Forward and reverse unified diffs have symmetric stats and valid hunk headers.
+        let text_a = a_lines.join("\n");
+        let text_b = b_lines.join("\n");
+        let ctx = rng.range(5);
+        let forward = diff::unified_diff("old", &text_a, "new", &text_b, ctx);
+        let reverse = diff::unified_diff("new", &text_b, "old", &text_a, ctx);
+
+        assert_eq!(forward.identical, text_a == text_b);
+        assert_eq!(reverse.identical, text_a == text_b);
+        assert_eq!(forward.stats.additions, reverse.stats.deletions);
+        assert_eq!(forward.stats.deletions, reverse.stats.additions);
+        assert_eq!(forward.stats.unchanged, reverse.stats.unchanged);
+
+        if forward.identical {
+            assert!(forward.unified.is_empty());
+        } else {
+            assert!(forward.unified.starts_with("--- old\n+++ new\n"));
+            // Verify every hunk header's line counts match the lines in that hunk.
+            let lines: Vec<&str> = forward.unified.lines().collect();
+            let mut idx = 2;
+            while idx < lines.len() {
+                let header = lines[idx];
+                assert!(header.starts_with("@@ -"), "unexpected header: {header}");
+                let inner = header
+                    .strip_prefix("@@ ")
+                    .and_then(|s| s.strip_suffix(" @@"))
+                    .unwrap();
+                let (old_part, new_part) = inner.split_once(' ').unwrap();
+                let expected_old: usize = old_part.split_once(',').unwrap().1.parse().unwrap();
+                let expected_new: usize = new_part.split_once(',').unwrap().1.parse().unwrap();
+                idx += 1;
+                let mut seen_old = 0usize;
+                let mut seen_new = 0usize;
+                while idx < lines.len() && !lines[idx].starts_with("@@ ") {
+                    let line = lines[idx];
+                    if line.starts_with(' ') {
+                        seen_old += 1;
+                        seen_new += 1;
+                    } else if line.starts_with('-') {
+                        seen_old += 1;
+                    } else if line.starts_with('+') {
+                        seen_new += 1;
+                    } else if !line.starts_with('\\') {
+                        panic!("unexpected unified diff line: {line}");
+                    }
+                    idx += 1;
+                }
+                assert_eq!(seen_old, expected_old, "hunk old count mismatch: {header}");
+                assert_eq!(seen_new, expected_new, "hunk new count mismatch: {header}");
+            }
+        }
     }
 }

@@ -19,12 +19,24 @@ impl TempDir {
     }
 
     fn run(&self, args: &[&str], stdin_data: Option<&str>) -> Output {
+        self.run_with_env(args, stdin_data, &[])
+    }
+
+    fn run_with_env(
+        &self,
+        args: &[&str],
+        stdin_data: Option<&str>,
+        extra_env: &[(&str, &std::path::Path)],
+    ) -> Output {
         let mut command = Command::new(env!("CARGO_BIN_EXE_expander-mcp"));
         command
             .args(args)
             .env("EXPANDER_MCP_DIR", &self.0)
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
+        for (key, value) in extra_env {
+            command.env(key, value);
+        }
         if stdin_data.is_some() {
             command.stdin(Stdio::piped());
         } else {
@@ -739,4 +751,475 @@ fn mcp_stdio_recovers_from_malformed_jsonrpc_and_utf8_stress_storm() {
     );
     assert_eq!(responses[9]["id"], 12);
     assert_eq!(responses[9]["result"], json!({}));
+}
+
+#[test]
+fn cli_and_mcp_named_parameters_pipe_defaults_and_strict_escaping() {
+    let env = TempDir::new();
+
+    let template_body = r"Deploy {{service}} to {{env|staging}} ({{env}}) at {{url|http://localhost:8080}} with $1. Literal \{{env|staging}} \$1 and \\{{env|staging}}.";
+    assert!(
+        env.run(&["set", "deploy", template_body], None)
+            .status
+            .success()
+    );
+
+    // show lists pipe-default named parameters and positional forms, ignoring escaped ones.
+    let show = env.run(&["show", "deploy"], None);
+    assert!(show.status.success());
+    let show_text = String::from_utf8(show.stdout).unwrap();
+    assert!(show_text.contains("env"));
+    assert!(show_text.contains("default: staging"));
+    assert!(show_text.contains("default: http://localhost:8080"));
+    assert!(show_text.contains("Positional: $1"));
+
+    // Expand using defaults + positional + lowercase named value.
+    let expanded_defaults = env.run(&["expand", "deploy", "canary", "service=payments"], None);
+    assert!(expanded_defaults.status.success());
+    assert_eq!(
+        String::from_utf8(expanded_defaults.stdout).unwrap(),
+        r"Deploy payments to staging (staging) at http://localhost:8080 with canary. Literal {{env|staging}} $1 and \staging."
+            .to_string()
+            + "\n"
+    );
+
+    // Override pipe defaults including values with spaces.
+    let expanded_override = env.run(
+        &[
+            "get",
+            "deploy",
+            "release",
+            "service=auth api",
+            "env=production",
+            "url=https://api.example.com:8443",
+        ],
+        None,
+    );
+    assert!(expanded_override.status.success());
+    assert_eq!(
+        String::from_utf8(expanded_override.stdout).unwrap(),
+        r"Deploy auth api to production (production) at https://api.example.com:8443 with release. Literal {{env|staging}} $1 and \production."
+            .to_string()
+            + "\n"
+    );
+
+    // Template with conflicting defaults surfaces warnings in show and MCP get_prompt.
+    assert!(
+        env.run(&["set", "warn-tpl", "{{env|dev}} vs {{env|prod}}"], None)
+            .status
+            .success()
+    );
+    let warn_show = env.run(&["show", "warn-tpl"], None);
+    assert!(
+        String::from_utf8(warn_show.stdout)
+            .unwrap()
+            .contains("Template warnings:")
+    );
+
+    // Verify MCP prompts/list, prompts/get, get_prompt, and expand_prompt over stdio.
+    let session = [
+        r#"{"jsonrpc":"2.0","id":1,"method":"prompts/list"}"#,
+        r#"{"jsonrpc":"2.0","id":2,"method":"prompts/get","params":{"name":"deploy","arguments":{"arguments":"rollout service=core","env":"prod"}}}"#,
+        r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"get_prompt","arguments":{"name":"warn-tpl"}}}"#,
+        r#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"expand_prompt","arguments":{"name":"deploy","arguments":"v2 service=edge env=qa"}}}"#,
+    ]
+    .join("\n")
+        + "\n";
+    let mcp_out = env.run(&["serve"], Some(&session));
+    assert!(mcp_out.status.success());
+    let responses: Vec<Value> = String::from_utf8(mcp_out.stdout)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+
+    let deploy_args = responses[0]["result"]["prompts"][0]["arguments"]
+        .as_array()
+        .unwrap();
+    assert!(deploy_args.iter().any(|arg| arg["name"] == "env"));
+    assert!(deploy_args.iter().any(|arg| arg["name"] == "url"));
+    assert_eq!(
+        responses[1]["result"]["messages"][0]["content"]["text"],
+        r"Deploy core to prod (prod) at http://localhost:8080 with rollout. Literal {{env|staging}} $1 and \prod."
+    );
+    assert_eq!(
+        responses[2]["result"]["structuredContent"]["warnings"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(
+        responses[3]["result"]["content"][0]["text"],
+        r"Deploy edge to qa (qa) at http://localhost:8080 with v2. Literal {{env|staging}} $1 and \qa."
+    );
+}
+
+#[test]
+fn cli_and_mcp_prompt_tags_metadata_filtering_and_bundle_roundtrip() {
+    let source = TempDir::new();
+    let target = TempDir::new();
+
+    // Legacy untagged prompt file remains 100% compatible.
+    assert!(
+        source
+            .run(&["set", "legacy-plain", "Legacy untagged prompt."], None)
+            .status
+            .success()
+    );
+
+    // Tagged prompts created via CLI flags and via frontmatter stdin.
+    assert!(
+        source
+            .run(
+                &[
+                    "set",
+                    "rust-sec",
+                    "--tag",
+                    "Rust",
+                    "--tag",
+                    "security",
+                    "--description",
+                    "Strict Rust security checklist",
+                    "Review {{file|src/main.rs}} for security."
+                ],
+                None
+            )
+            .status
+            .success()
+    );
+    assert!(
+        source
+            .run(
+                &["set", "rust-perf", "--tags=rust,perf"],
+                Some("Benchmark {{target|hot_loop}}.\n")
+            )
+            .status
+            .success()
+    );
+    assert!(
+        source
+            .run(
+                &["set", "docs-api"],
+                Some("---\ntags:\n  - docs\n  - rust\n---\nDocument {{module|api}}.\n")
+            )
+            .status
+            .success()
+    );
+
+    // get strips frontmatter cleanly while show displays tags and description.
+    let expanded = source.run(&["get", "rust-sec"], None);
+    assert!(expanded.status.success());
+    assert_eq!(
+        String::from_utf8(expanded.stdout).unwrap(),
+        "Review src/main.rs for security.\n"
+    );
+    let shown = source.run(&["show", "rust-sec"], None);
+    let shown_text = String::from_utf8(shown.stdout).unwrap();
+    assert!(shown_text.contains("Tags: rust, security"));
+    assert!(shown_text.contains("Description: Strict Rust security checklist"));
+
+    // CLI list --tag with deterministic sorting and cursor pagination.
+    let page1 = source.run(&["list", "--tag", "RUST", "--limit", "2", "--json"], None);
+    assert!(page1.status.success());
+    let p1: Value = serde_json::from_slice(&page1.stdout).unwrap();
+    assert_eq!(p1["total"], 3);
+    assert_eq!(p1["prompts"][0]["name"], "docs-api");
+    assert_eq!(p1["prompts"][1]["name"], "rust-perf");
+    let cursor = p1["nextCursor"].as_str().unwrap();
+
+    let page2 = source.run(
+        &[
+            "list", "--tag", "rust", "--limit", "2", "--cursor", cursor, "--json",
+        ],
+        None,
+    );
+    assert!(page2.status.success());
+    let p2: Value = serde_json::from_slice(&page2.stdout).unwrap();
+    assert_eq!(p2["prompts"].as_array().unwrap().len(), 1);
+    assert_eq!(p2["prompts"][0]["name"], "rust-sec");
+    assert_eq!(p2["prompts"][0]["tags"], json!(["rust", "security"]));
+
+    // Multi-tag AND filtering.
+    let narrow = source.run(
+        &["list", "--tag", "rust", "--tag", "security", "--json"],
+        None,
+    );
+    let narrow_json: Value = serde_json::from_slice(&narrow.stdout).unwrap();
+    assert_eq!(narrow_json["total"], 1);
+    assert_eq!(narrow_json["prompts"][0]["name"], "rust-sec");
+
+    // Invalid tag fails cleanly.
+    assert!(
+        !source
+            .run(&["list", "--tag", "bad tag"], None)
+            .status
+            .success()
+    );
+
+    // export --tag + import preserves frontmatter tags faithfully.
+    let exported = source.run(&["export", "--tag", "rust"], None);
+    assert!(exported.status.success());
+    let bundle_text = String::from_utf8(exported.stdout).unwrap();
+    let imported = target.run(&["import", "--json"], Some(&bundle_text));
+    assert!(imported.status.success());
+    let imp_json: Value = serde_json::from_slice(&imported.stdout).unwrap();
+    assert_eq!(imp_json["imported"], 3);
+
+    // MCP stdio session verifying set_prompt tags, list_prompts, and prompts/list tag filtering.
+    let session = [
+        r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"set_prompt","arguments":{"name":"mcp-tagged","prompt":"Check {{item|all}}.","tags":["ops","rust"]}}}"#,
+        r#"{"jsonrpc":"2.0","id":2,"method":"prompts/list","params":{"tags":["rust","security"]}}"#,
+        r#"{"jsonrpc":"2.0","id":3,"method":"prompts/list","params":{"tag":"ops"}}"#,
+        r#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"list_prompts","arguments":{"tag":"rust","limit":2}}}"#,
+    ]
+    .join("\n")
+        + "\n";
+    let mcp_out = target.run(&["serve"], Some(&session));
+    assert!(mcp_out.status.success());
+    let responses: Vec<Value> = String::from_utf8(mcp_out.stdout)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(
+        responses[0]["result"]["structuredContent"]["tags"],
+        json!(["ops", "rust"])
+    );
+    assert_eq!(
+        responses[1]["result"]["prompts"].as_array().unwrap().len(),
+        1
+    );
+    assert_eq!(responses[1]["result"]["prompts"][0]["name"], "rust-sec");
+    assert_eq!(responses[2]["result"]["prompts"][0]["name"], "mcp-tagged");
+    assert_eq!(responses[3]["result"]["structuredContent"]["total"], 4);
+}
+
+#[test]
+fn cli_and_mcp_versioned_prompt_diff_workflow() {
+    let env = TempDir::new();
+
+    assert!(
+        env.run(&["set", "audit", "Line 1\nCheck speed.\nLine 3"], None)
+            .status
+            .success()
+    );
+    assert!(
+        env.run(&["set", "audit", "Line 1\nCheck security.\nLine 3"], None)
+            .status
+            .success()
+    );
+    assert!(
+        env.run(
+            &[
+                "set",
+                "audit",
+                "Line 1\nCheck security.\nLine 3\nCite exact lines."
+            ],
+            None
+        )
+        .status
+        .success()
+    );
+
+    let hist_out = env.run(&["history", "audit", "--json"], None);
+    let hist: Value = serde_json::from_slice(&hist_out.stdout).unwrap();
+    let newest_rev = hist["revisions"][0]["revision"].as_str().unwrap();
+    let oldest_rev = hist["revisions"][1]["revision"].as_str().unwrap();
+
+    // Default CLI diff compares latest backup to current.
+    let diff_default = env.run(&["diff", "audit"], None);
+    assert!(diff_default.status.success());
+    let diff_text = String::from_utf8(diff_default.stdout).unwrap();
+    assert!(diff_text.contains("--- audit ("));
+    assert!(diff_text.contains("+++ audit (current)"));
+    assert!(diff_text.contains("+Cite exact lines."));
+
+    // CLI diff with specific revision and --json.
+    let diff_oldest = env.run(
+        &["diff", "audit", oldest_rev, "--context", "0", "--json"],
+        None,
+    );
+    assert!(diff_oldest.status.success());
+    let diff_json: Value = serde_json::from_slice(&diff_oldest.stdout).unwrap();
+    assert_eq!(diff_json["identical"], false);
+    assert_eq!(diff_json["stats"]["additions"], 2);
+    assert_eq!(diff_json["stats"]["deletions"], 1);
+    assert_eq!(diff_json["base_revision"], oldest_rev);
+
+    // Revision-to-revision diff via --against.
+    let rev_diff = env.run(
+        &[
+            "diff",
+            "audit",
+            "--revision",
+            oldest_rev,
+            "--against",
+            newest_rev,
+            "--json",
+        ],
+        None,
+    );
+    assert!(rev_diff.status.success());
+    let rev_json: Value = serde_json::from_slice(&rev_diff.stdout).unwrap();
+    assert_eq!(rev_json["target_label"], newest_rev);
+    assert_eq!(rev_json["stats"]["additions"], 1);
+    assert_eq!(rev_json["stats"]["deletions"], 1);
+
+    // Invalid CLI diff invocations fail cleanly.
+    for bad in [
+        &["diff"][..],
+        &["diff", "audit", "--revision", "nonexistent"][..],
+        &["diff", "audit", "--context", "-1"][..],
+        &["diff", "audit", "--bogus"][..],
+    ] {
+        assert!(
+            !env.run(bad, None).status.success(),
+            "expected failure for {bad:?}"
+        );
+    }
+
+    // MCP prompt_diff over stdio JSON-RPC.
+    let session = [
+        r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"prompt_diff","arguments":{"name":"audit"}}}"#,
+        &json!({
+            "jsonrpc":"2.0","id":2,"method":"tools/call",
+            "params":{"name":"prompt_diff","arguments":{"name":"audit","revision":oldest_rev,"context":1}}
+        })
+        .to_string(),
+        r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"prompt_diff","arguments":{"name":"audit","revision":"missing"}}}"#,
+    ]
+    .join("\n")
+        + "\n";
+    let mcp_out = env.run(&["serve"], Some(&session));
+    assert!(mcp_out.status.success());
+    let responses: Vec<Value> = String::from_utf8(mcp_out.stdout)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(
+        responses[0]["result"]["structuredContent"]["stats"]["additions"],
+        1
+    );
+    assert!(
+        responses[1]["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("-Check speed.")
+    );
+    assert_eq!(responses[2]["result"]["isError"], true);
+}
+
+#[test]
+fn cli_doctor_diagnostics_read_only_corrupt_files_symlinks_and_client_configs() {
+    let base = TempDir::new();
+    let home_dir = base.0.join("fake-home");
+    let prompts_dir = base.0.join("prompts-store");
+    fs::create_dir_all(&home_dir).unwrap();
+    let home_var = if cfg!(windows) { "USERPROFILE" } else { "HOME" };
+
+    // Fresh nonexistent prompts_dir passes doctor and is NOT created (read-only).
+    let fresh = Command::new(env!("CARGO_BIN_EXE_expander-mcp"))
+        .args(["doctor", "--json"])
+        .env("EXPANDER_MCP_DIR", &prompts_dir)
+        .env(home_var, &home_dir)
+        .output()
+        .unwrap();
+    assert!(fresh.status.success());
+    let fresh_json: Value = serde_json::from_slice(&fresh.stdout).unwrap();
+    assert_eq!(fresh_json["summary"]["healthy"], true);
+    assert!(!prompts_dir.exists());
+
+    // Populate healthy prompt, backup, and valid Cursor + Codex configs.
+    let env = TempDir::new();
+    assert!(
+        env.run(&["set", "clean", "Version one."], None)
+            .status
+            .success()
+    );
+    assert!(
+        env.run(&["set", "clean", "Version two."], None)
+            .status
+            .success()
+    );
+    fs::create_dir_all(home_dir.join(".cursor")).unwrap();
+    fs::write(
+        home_dir.join(".cursor/mcp.json"),
+        r#"{"mcpServers":{"expander":{"command":"expander-mcp","args":["serve"]}}}"#,
+    )
+    .unwrap();
+    fs::create_dir_all(home_dir.join(".codex")).unwrap();
+    fs::write(
+        home_dir.join(".codex/config.toml"),
+        "[mcp_servers.expander]\ncommand = \"expander-mcp\"\n",
+    )
+    .unwrap();
+
+    let healthy = env.run_with_env(&["doctor", "--json"], None, &[(home_var, &home_dir)]);
+    assert!(
+        healthy.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&healthy.stderr)
+    );
+    let healthy_json: Value = serde_json::from_slice(&healthy.stdout).unwrap();
+    assert_eq!(healthy_json["summary"]["healthy"], true);
+    assert_eq!(healthy_json["summary"]["prompt_count"], 1);
+    assert_eq!(healthy_json["summary"]["backup_count"], 2);
+
+    // Introduce corrupt non-UTF-8 prompt, corrupt backup, and broken Cursor JSON.
+    fs::write(env.0.join("broken.md"), [0xff, 0xfe, 0xfd]).unwrap();
+    fs::write(env.0.join(".broken.md.bak"), [0xff, 0xfe]).unwrap();
+    fs::write(home_dir.join(".cursor/mcp.json"), "{broken json").unwrap();
+
+    #[cfg(unix)]
+    let outside = {
+        use std::os::unix::fs::symlink;
+        let target = base.0.join("outside.txt");
+        fs::write(&target, "immutable").unwrap();
+        symlink(&target, env.0.join("linked.md")).unwrap();
+        target
+    };
+
+    let unhealthy = env.run_with_env(&["doctor", "--json"], None, &[(home_var, &home_dir)]);
+    assert!(!unhealthy.status.success());
+    let report: Value = serde_json::from_slice(&unhealthy.stdout).unwrap();
+    assert_eq!(report["summary"]["healthy"], false);
+    assert!(report["summary"]["error"].as_u64().unwrap() >= 3);
+    let checks = report["checks"].as_array().unwrap();
+    assert!(
+        checks
+            .iter()
+            .any(|c| c["target"] == "broken.md" && c["status"] == "error")
+    );
+    assert!(
+        checks
+            .iter()
+            .any(|c| c["target"] == ".broken.md.bak" && c["status"] == "error")
+    );
+    assert!(checks.iter().any(|c| {
+        c["target"]
+            .as_str()
+            .is_some_and(|t| t.starts_with("cursor:"))
+            && c["status"] == "error"
+    }));
+    #[cfg(unix)]
+    {
+        assert!(
+            checks
+                .iter()
+                .any(|c| c["target"] == "linked.md" && c["category"] == "symlinks")
+        );
+        assert_eq!(fs::read_to_string(&outside).unwrap(), "immutable");
+    }
+
+    // Human-readable output also runs and rejects unknown flags.
+    let human = env.run_with_env(&["doctor"], None, &[(home_var, &home_dir)]);
+    assert!(!human.status.success());
+    assert!(
+        String::from_utf8(human.stdout)
+            .unwrap()
+            .contains("Summary:")
+    );
+    assert!(!env.run(&["doctor", "--unknown"], None).status.success());
 }
