@@ -3,6 +3,7 @@ mod setup;
 mod store;
 mod template;
 
+use std::collections::HashMap;
 use std::env;
 use std::io::{self, Read};
 use std::process::ExitCode;
@@ -25,14 +26,22 @@ fn run() -> Result<(), String> {
     let rest: Vec<String> = args.collect();
 
     match command.as_str() {
-        "serve" => mcp::serve(PromptStore::from_environment()?),
+        "serve" => {
+            if !rest.is_empty() {
+                return Err("usage: expander-mcp serve".into());
+            }
+            mcp::serve(PromptStore::from_environment()?)
+        }
         "setup" => setup::run(&rest),
         "set" => cli_set(&rest),
         "get" | "expand" => cli_get(&rest),
         "show" => cli_show(&rest),
-        "list" | "ls" => cli_list(),
+        "list" | "ls" => cli_list(&rest),
         "delete" | "remove" | "rm" => cli_delete(&rest),
         "path" => {
+            if !rest.is_empty() {
+                return Err("usage: expander-mcp path".into());
+            }
             println!("{}", PromptStore::from_environment()?.root().display());
             Ok(())
         }
@@ -79,8 +88,27 @@ fn cli_get(args: &[String]) -> Result<(), String> {
         return Err("usage: expander-mcp get <name> [arguments...]".into());
     };
     let prompt = PromptStore::from_environment()?.get(name)?;
-    let arguments = args.get(1..).unwrap_or_default().join(" ");
-    let expansion = template::expand(&prompt, &arguments);
+    let extra = args.get(1..).unwrap_or_default();
+    let arguments = extra.join(" ");
+    // Preserve shell-quoted `KEY=value with spaces` arguments that the shell
+    // already unquoted into a single argv element.
+    let mut named = HashMap::new();
+    for arg in extra {
+        if let Some((key, value)) = arg.split_once('=') {
+            let valid_key = !key.is_empty()
+                && key
+                    .chars()
+                    .all(|ch| ch.is_ascii_alphanumeric() || ch == '_');
+            if valid_key
+                && value.chars().any(char::is_whitespace)
+                && !((value.starts_with('"') && value.ends_with('"') && value.len() >= 2)
+                    || (value.starts_with('\'') && value.ends_with('\'') && value.len() >= 2))
+            {
+                named.insert(key.to_string(), value.to_string());
+            }
+        }
+    }
+    let expansion = template::expand_with(&prompt, &arguments, &named);
     print!("{}", expansion.text);
     if !expansion.text.ends_with('\n') {
         println!();
@@ -104,7 +132,7 @@ fn cli_get(args: &[String]) -> Result<(), String> {
 }
 
 fn cli_show(args: &[String]) -> Result<(), String> {
-    let Some(name) = args.first() else {
+    let [name] = args else {
         return Err("usage: expander-mcp show <name>".into());
     };
     let prompt = PromptStore::from_environment()?.get(name)?;
@@ -153,7 +181,10 @@ fn cli_show(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
-fn cli_list() -> Result<(), String> {
+fn cli_list(args: &[String]) -> Result<(), String> {
+    if !args.is_empty() {
+        return Err("usage: expander-mcp list".into());
+    }
     for prompt in PromptStore::from_environment()?.list()? {
         if prompt.description.is_empty() {
             println!("{}", prompt.name);
@@ -165,7 +196,7 @@ fn cli_list() -> Result<(), String> {
 }
 
 fn cli_delete(args: &[String]) -> Result<(), String> {
-    let Some(name) = args.first() else {
+    let [name] = args else {
         return Err("usage: expander-mcp delete <name>".into());
     };
     PromptStore::from_environment()?.delete(name)?;
