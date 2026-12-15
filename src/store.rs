@@ -13,6 +13,7 @@ const HISTORY_DIR_NAME: &str = ".history";
 const LEGACY_BACKUP_REVISION: &str = "bak";
 const CURSOR_PREFIX: &str = "after:";
 const MAX_HISTORY_REVISIONS: usize = 50;
+pub const MIN_BACKUP_RETENTION: usize = 1;
 pub const MAX_TAG_LEN: usize = 32;
 pub const MAX_TAGS_PER_PROMPT: usize = 32;
 const MAX_DESCRIPTION_LEN: usize = 200;
@@ -113,6 +114,28 @@ pub struct CopyOutcome {
     pub to: String,
     pub version: String,
     pub overwritten: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct PrunePromptReport {
+    pub name: String,
+    pub total_before: usize,
+    pub kept: usize,
+    pub pruned: usize,
+    pub reclaimed_bytes: u64,
+    pub pruned_revisions: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct PruneReport {
+    pub keep: usize,
+    pub dry_run: bool,
+    pub prompts_scanned: usize,
+    pub prompts_pruned: usize,
+    pub total_pruned: usize,
+    pub total_kept: usize,
+    pub reclaimed_bytes: u64,
+    pub prompts: Vec<PrunePromptReport>,
 }
 
 #[derive(Debug, Clone)]
@@ -891,6 +914,223 @@ impl PromptStore {
             identical: result.identical,
             stats: result.stats,
             unified: result.unified,
+        })
+    }
+
+    /// Prunes older versioned backup snapshots in `.history/<name>/` while keeping at least
+    /// `keep` (>= `MIN_BACKUP_RETENTION`) newest revisions per prompt. Active prompt files
+    /// (`<name>.md`) and latest `.bak` files are never modified or deleted.
+    ///
+    /// When `dry_run` is true, no filesystem mutations occur. When `dry_run` is false, all
+    /// targeted history directories and files are validated for symlinks up front and each
+    /// prompt's pruned snapshots are staged atomically before unlinking, rolling back on error.
+    pub fn prune_backups(
+        &self,
+        name: Option<&str>,
+        keep: usize,
+        dry_run: bool,
+    ) -> Result<PruneReport, String> {
+        if keep < MIN_BACKUP_RETENTION {
+            return Err(format!(
+                "keep must be at least {MIN_BACKUP_RETENTION} to preserve minimum backup retention"
+            ));
+        }
+
+        let history_root = self.history_root();
+        ensure_safe_directory(&history_root, "history directory")?;
+
+        let target_names: Vec<String> = match name {
+            Some(target) => {
+                validate_name(target)?;
+                ensure_not_symlink(&self.path_for(target), &format!("prompt '{target}'"))?;
+                ensure_not_symlink(
+                    &self.backup_path_for(target),
+                    &format!("backup for prompt '{target}'"),
+                )?;
+                let dir = self.history_dir_for(target);
+                ensure_safe_directory(&dir, &format!("history directory for prompt '{target}'"))?;
+                if dir.exists() {
+                    vec![target.to_string()]
+                } else {
+                    Vec::new()
+                }
+            }
+            None => {
+                if !history_root.exists() {
+                    Vec::new()
+                } else {
+                    let mut names = Vec::new();
+                    let entries = fs::read_dir(&history_root).map_err(|error| {
+                        format!("could not read {}: {error}", history_root.display())
+                    })?;
+                    for entry in entries {
+                        let entry = entry.map_err(|error| {
+                            format!("could not read history directory entry: {error}")
+                        })?;
+                        let path = entry.path();
+                        let file_type = entry.file_type().map_err(|error| {
+                            format!("could not inspect {}: {error}", path.display())
+                        })?;
+                        if file_type.is_symlink() {
+                            return Err(format!(
+                                "history entry '{}' cannot be a symbolic link",
+                                path.display()
+                            ));
+                        }
+                        if !file_type.is_dir() {
+                            continue;
+                        }
+                        let Some(dir_name) = path
+                            .file_name()
+                            .and_then(|value| value.to_str())
+                            .map(str::to_owned)
+                        else {
+                            continue;
+                        };
+                        if validate_name(&dir_name).is_err() {
+                            continue;
+                        }
+                        ensure_not_symlink(
+                            &self.path_for(&dir_name),
+                            &format!("prompt '{dir_name}'"),
+                        )?;
+                        ensure_not_symlink(
+                            &self.backup_path_for(&dir_name),
+                            &format!("backup for prompt '{dir_name}'"),
+                        )?;
+                        names.push(dir_name);
+                    }
+                    names.sort();
+                    names
+                }
+            }
+        };
+
+        // Pre-validate every targeted history directory and collect pruning plans before any write.
+        struct PromptPrunePlan {
+            name: String,
+            dir: PathBuf,
+            total_before: usize,
+            kept: usize,
+            to_prune: Vec<(String, PathBuf, u64)>,
+        }
+
+        let mut plans: Vec<PromptPrunePlan> = Vec::with_capacity(target_names.len());
+        for prompt_name in target_names {
+            let dir = self.history_dir_for(&prompt_name);
+            ensure_safe_directory(
+                &dir,
+                &format!("history directory for prompt '{prompt_name}'"),
+            )?;
+            let mut files = self.read_history_files(&prompt_name, &dir)?;
+            files.sort_by(|left, right| right.0.cmp(&left.0).then_with(|| right.1.cmp(&left.1)));
+
+            let total_before = files.len();
+            let kept = total_before.min(keep);
+            let mut to_prune = Vec::new();
+            for (_, rev, path) in files.into_iter().skip(keep) {
+                let meta = fs::symlink_metadata(&path).map_err(|error| {
+                    format!(
+                        "could not inspect backup revision '{rev}' for prompt '{prompt_name}': {error}"
+                    )
+                })?;
+                if meta.file_type().is_symlink() {
+                    return Err(format!(
+                        "history entry for prompt '{prompt_name}' cannot be a symbolic link"
+                    ));
+                }
+                if !meta.is_file() {
+                    return Err(format!(
+                        "history entry '{rev}' for prompt '{prompt_name}' must be a regular file"
+                    ));
+                }
+                to_prune.push((rev, path, meta.len()));
+            }
+            plans.push(PromptPrunePlan {
+                name: prompt_name,
+                dir,
+                total_before,
+                kept,
+                to_prune,
+            });
+        }
+
+        let mut prompt_reports = Vec::with_capacity(plans.len());
+        let mut prompts_pruned = 0usize;
+        let mut total_pruned = 0usize;
+        let mut total_kept = 0usize;
+        let mut total_reclaimed = 0u64;
+
+        for plan in plans {
+            let pruned_count = plan.to_prune.len();
+            let reclaimed: u64 = plan.to_prune.iter().map(|(_, _, bytes)| *bytes).sum();
+            let pruned_revisions: Vec<String> = plan
+                .to_prune
+                .iter()
+                .map(|(rev, _, _)| rev.clone())
+                .collect();
+
+            if !dry_run && !plan.to_prune.is_empty() {
+                // Stage removals atomically via same-directory renames so concurrent readers
+                // never see partially pruned state, rolling back if any rename fails.
+                let mut staged: Vec<(PathBuf, PathBuf)> = Vec::with_capacity(plan.to_prune.len());
+                for (_, orig_path, _) in &plan.to_prune {
+                    ensure_not_symlink(
+                        orig_path,
+                        &format!("history revision for prompt '{}'", plan.name),
+                    )?;
+                    let seq = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+                    let temp_path = plan
+                        .dir
+                        .join(format!(".expander.prune.{}.{seq}.tmp", std::process::id()));
+                    if let Err(error) = fs::rename(orig_path, &temp_path) {
+                        for (src, dst) in staged.into_iter().rev() {
+                            let _ = fs::rename(dst, src);
+                        }
+                        return Err(format!(
+                            "could not stage backup prune for '{}': {error}",
+                            orig_path.display()
+                        ));
+                    }
+                    staged.push((orig_path.clone(), temp_path));
+                }
+
+                for (_, temp_path) in staged {
+                    fs::remove_file(&temp_path).map_err(|error| {
+                        format!(
+                            "could not remove pruned backup snapshot '{}': {error}",
+                            temp_path.display()
+                        )
+                    })?;
+                }
+            }
+
+            if pruned_count > 0 {
+                prompts_pruned += 1;
+            }
+            total_pruned += pruned_count;
+            total_kept += plan.kept;
+            total_reclaimed = total_reclaimed.saturating_add(reclaimed);
+
+            prompt_reports.push(PrunePromptReport {
+                name: plan.name,
+                total_before: plan.total_before,
+                kept: plan.kept,
+                pruned: pruned_count,
+                reclaimed_bytes: reclaimed,
+                pruned_revisions,
+            });
+        }
+
+        Ok(PruneReport {
+            keep,
+            dry_run,
+            prompts_scanned: prompt_reports.len(),
+            prompts_pruned,
+            total_pruned,
+            total_kept,
+            reclaimed_bytes: total_reclaimed,
+            prompts: prompt_reports,
         })
     }
 
@@ -2514,5 +2754,93 @@ mod tests {
         assert_eq!(trace.defaults_used[0].value, "security");
         assert_eq!(trace.stats.lines, 2);
         assert_eq!(trace.stats.chars, trace.rendered.chars().count());
+    }
+
+    #[test]
+    fn prune_backups_enforces_retention_dry_run_and_preserves_active_prompts() {
+        let test = TestStore::new();
+        let store = &test.store;
+
+        // Create 5 versions of alpha (4 backups) and 3 versions of beta (2 backups).
+        for i in 1..=5 {
+            store.set("alpha", &format!("Alpha revision {i}.")).unwrap();
+        }
+        for i in 1..=3 {
+            store.set("beta", &format!("Beta revision {i}.")).unwrap();
+        }
+
+        // Minimum retention bound: keep = 0 is always rejected without mutating anything.
+        assert!(store.prune_backups(None, 0, false).is_err());
+        assert!(store.prune_backups(Some("alpha"), 0, true).is_err());
+
+        let before_alpha = store.history("alpha", None).unwrap();
+        let before_beta = store.history("beta", None).unwrap();
+        assert_eq!(before_alpha.len(), 4);
+        assert_eq!(before_beta.len(), 2);
+
+        // Dry run previews exact removals and leaves every file untouched.
+        let dry = store.prune_backups(None, 2, true).unwrap();
+        assert!(dry.dry_run);
+        assert_eq!(dry.keep, 2);
+        assert_eq!(dry.prompts_scanned, 2);
+        assert_eq!(dry.prompts_pruned, 1);
+        assert_eq!(dry.total_pruned, 2);
+        assert_eq!(dry.total_kept, 4);
+        assert!(dry.reclaimed_bytes > 0);
+        assert_eq!(store.history("alpha", None).unwrap(), before_alpha);
+        assert_eq!(store.history("beta", None).unwrap(), before_beta);
+
+        // Real prune removes only the 2 oldest alpha snapshots and preserves active prompts.
+        let applied = store.prune_backups(None, 2, false).unwrap();
+        assert!(!applied.dry_run);
+        assert_eq!(applied.total_pruned, dry.total_pruned);
+        assert_eq!(applied.reclaimed_bytes, dry.reclaimed_bytes);
+
+        let after_alpha = store.history("alpha", None).unwrap();
+        assert_eq!(after_alpha.len(), 2);
+        assert_eq!(after_alpha, before_alpha[..2]);
+        assert_eq!(store.history("beta", None).unwrap(), before_beta);
+        assert_eq!(store.get("alpha").unwrap(), "Alpha revision 5.");
+        assert_eq!(store.get("beta").unwrap(), "Beta revision 3.");
+
+        // Second prune with same keep is a no-op.
+        let noop = store.prune_backups(None, 2, false).unwrap();
+        assert_eq!(noop.total_pruned, 0);
+        assert_eq!(noop.prompts_pruned, 0);
+
+        // Single-prompt prune keeping 1 preserves newest revision and active prompt.
+        let single = store.prune_backups(Some("alpha"), 1, false).unwrap();
+        assert_eq!(single.prompts_scanned, 1);
+        assert_eq!(single.total_pruned, 1);
+        assert_eq!(single.total_kept, 1);
+        assert_eq!(store.history("alpha", None).unwrap().len(), 1);
+        assert_eq!(store.get("alpha").unwrap(), "Alpha revision 5.");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn prune_backups_rejects_symlinks_without_deleting_anything() {
+        use std::os::unix::fs::symlink;
+
+        let test = TestStore::new();
+        let store = &test.store;
+        for i in 1..=4 {
+            store.set("safe", &format!("Safe v{i}")).unwrap();
+        }
+        let before = store.history("safe", None).unwrap();
+        assert_eq!(before.len(), 3);
+
+        let outside = store.root().join("outside.md");
+        fs::write(&outside, "do not touch").unwrap();
+        let sym_rev = store
+            .history_dir_for("safe")
+            .join("000000-0123456789abcdef.md");
+        symlink(&outside, &sym_rev).unwrap();
+
+        assert!(store.prune_backups(None, 1, false).is_err());
+        assert_eq!(fs::read_to_string(&outside).unwrap(), "do not touch");
+        // Remove the symlink and confirm all 3 original revisions survived untouched.
+        fs::remove_file(&sym_rev).unwrap();
+        assert_eq!(store.history("safe", None).unwrap(), before);
     }
 }

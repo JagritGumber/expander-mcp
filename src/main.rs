@@ -59,6 +59,7 @@ fn run() -> Result<(), String> {
         "history" => cli_history(&rest),
         "diff" => cli_diff(&rest),
         "restore" => cli_restore(&rest),
+        "prune" => cli_prune(&rest),
         "doctor" => cli_doctor(&rest),
         "completions" => cli_completions(&rest),
         "export" => cli_export(&rest),
@@ -805,6 +806,105 @@ fn cli_restore(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+fn cli_prune(args: &[String]) -> Result<(), String> {
+    let mut name: Option<String> = None;
+    let mut keep: Option<usize> = None;
+    let mut dry_run = false;
+    let mut as_json = false;
+
+    let mut index = 0;
+    while index < args.len() {
+        let arg = args[index].as_str();
+        if arg == "--dry-run" {
+            dry_run = true;
+            index += 1;
+        } else if arg == "--json" {
+            as_json = true;
+            index += 1;
+        } else if arg == "--keep" || arg == "-k" {
+            let value = args
+                .get(index + 1)
+                .ok_or_else(|| format!("missing value for {arg}"))?;
+            keep = Some(parse_usize(arg, value)?);
+            index += 2;
+        } else if let Some(value) = arg.strip_prefix("--keep=") {
+            keep = Some(parse_usize("--keep", value)?);
+            index += 1;
+        } else if arg.starts_with('-') {
+            return Err(format!("unknown argument '{arg}' for prune"));
+        } else if name.is_none() {
+            name = Some(arg.to_string());
+            index += 1;
+        } else {
+            return Err(
+                "usage: expander-mcp prune [<name>] --keep <n> [--dry-run] [--json]".into(),
+            );
+        }
+    }
+
+    let Some(keep) = keep else {
+        return Err(
+            "missing required flag --keep <n>; usage: expander-mcp prune [<name>] --keep <n> [--dry-run] [--json]"
+                .into(),
+        );
+    };
+
+    let report = PromptStore::from_environment()?.prune_backups(name.as_deref(), keep, dry_run)?;
+    if as_json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&report)
+                .map_err(|error| format!("could not encode prune report: {error}"))?
+        );
+        return Ok(());
+    }
+
+    if report.total_pruned == 0 {
+        if report.dry_run {
+            println!(
+                "Dry run (keep={}): no older backup snapshots to prune across {} prompt(s) ({} kept).",
+                report.keep, report.prompts_scanned, report.total_kept
+            );
+        } else {
+            println!(
+                "No older backup snapshots to prune across {} prompt(s) ({} kept).",
+                report.prompts_scanned, report.total_kept
+            );
+        }
+        return Ok(());
+    }
+
+    for entry in &report.prompts {
+        if entry.pruned > 0 {
+            let verb = if report.dry_run {
+                "would prune"
+            } else {
+                "pruned"
+            };
+            println!(
+                "  {}: {verb} {} older snapshot(s), kept {} ({}B)",
+                entry.name, entry.pruned, entry.kept, entry.reclaimed_bytes
+            );
+        }
+    }
+    if report.dry_run {
+        println!(
+            "Dry run (keep={}): would prune {} snapshot(s) across {} prompt(s), keeping {} ({}B reclaimable).",
+            report.keep,
+            report.total_pruned,
+            report.prompts_pruned,
+            report.total_kept,
+            report.reclaimed_bytes
+        );
+    } else {
+        println!(
+            "Pruned {} older snapshot(s) across {} prompt(s), kept {} ({}B reclaimed).",
+            report.total_pruned, report.prompts_pruned, report.total_kept, report.reclaimed_bytes
+        );
+    }
+    Ok(())
+}
+
 fn cli_export(args: &[String]) -> Result<(), String> {
     let mut output_path: Option<String> = None;
     let mut prefix: Option<String> = None;
@@ -1146,6 +1246,7 @@ fn print_help() {
            expander-mcp history <name>        List saved backup revisions for a prompt\n\
            expander-mcp diff <name> [rev]     Diff current prompt against a backup revision\n\
            expander-mcp restore <name>        Restore a prompt from backup history\n\
+           expander-mcp prune [name] [opts]   Prune older backup snapshots while keeping recent ones\n\
            expander-mcp export [options]      Export prompts as a JSON bundle\n\
            expander-mcp import [path] [opts]  Import prompts from a JSON bundle\n\
            expander-mcp doctor [--json]       Run read-only storage and client diagnostics\n\

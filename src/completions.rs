@@ -310,6 +310,30 @@ const COMMANDS: &[CommandSpec] = &[
         ],
     },
     CommandSpec {
+        name: "prune",
+        aliases: &[],
+        description: "Prune older backup snapshots while preserving recent revisions",
+        completes_prompt_names: true,
+        positional_choices: &[],
+        flags: &[
+            FlagSpec {
+                long: "--keep",
+                short: Some("-k"),
+                takes_value: true,
+                description: "Number of newest backup snapshots to keep per prompt (minimum 1)",
+                choices: &[],
+            },
+            FlagSpec {
+                long: "--dry-run",
+                short: None,
+                takes_value: false,
+                description: "Preview backup snapshots that would be pruned without deleting",
+                choices: &[],
+            },
+            FLAG_JSON,
+        ],
+    },
+    CommandSpec {
         name: "export",
         aliases: &[],
         description: "Export prompts as a JSON bundle",
