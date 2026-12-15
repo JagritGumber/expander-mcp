@@ -1,4 +1,5 @@
 mod bundle;
+mod diff;
 #[cfg(test)]
 mod fuzz_tests;
 mod mcp;
@@ -45,6 +46,7 @@ fn run() -> Result<(), String> {
         "show" => cli_show(&rest),
         "list" | "ls" => cli_list(&rest),
         "history" => cli_history(&rest),
+        "diff" => cli_diff(&rest),
         "restore" => cli_restore(&rest),
         "export" => cli_export(&rest),
         "import" => cli_import(&rest),
@@ -640,6 +642,83 @@ fn cli_import(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+fn cli_diff(args: &[String]) -> Result<(), String> {
+    let Some(name) = args.first().filter(|arg| !arg.starts_with('-')) else {
+        return Err(
+            "usage: expander-mcp diff <name> [<revision>] [--revision <id>] [--against <id>] [--context <n>] [--json]"
+                .into(),
+        );
+    };
+
+    let mut revision: Option<String> = None;
+    let mut against: Option<String> = None;
+    let mut context = diff::DEFAULT_CONTEXT_LINES;
+    let mut as_json = false;
+    let mut index = 1;
+    while index < args.len() {
+        let arg = args[index].as_str();
+        if arg == "--json" {
+            as_json = true;
+            index += 1;
+        } else if arg == "--revision" || arg == "-r" {
+            if revision.is_some() {
+                return Err("only one --revision may be specified".into());
+            }
+            revision = Some(take_flag_value(arg, args.get(index + 1))?.to_string());
+            index += 2;
+        } else if let Some(value) = arg.strip_prefix("--revision=") {
+            if revision.is_some() {
+                return Err("only one --revision may be specified".into());
+            }
+            revision = Some(require_non_empty_flag("--revision", value)?.to_string());
+            index += 1;
+        } else if arg == "--against" {
+            against = Some(take_flag_value("--against", args.get(index + 1))?.to_string());
+            index += 2;
+        } else if let Some(value) = arg.strip_prefix("--against=") {
+            against = Some(require_non_empty_flag("--against", value)?.to_string());
+            index += 1;
+        } else if arg == "--context" || arg == "-U" {
+            let value = args
+                .get(index + 1)
+                .ok_or_else(|| format!("missing value for {arg}"))?;
+            context = parse_usize(arg, value)?;
+            index += 2;
+        } else if let Some(value) = arg.strip_prefix("--context=") {
+            context = parse_usize("--context", value)?;
+            index += 1;
+        } else if !arg.starts_with('-') && revision.is_none() {
+            revision = Some(arg.to_string());
+            index += 1;
+        } else {
+            return Err(format!("unknown argument '{arg}' for diff"));
+        }
+    }
+
+    let result = PromptStore::from_environment()?.diff(
+        name,
+        revision.as_deref(),
+        against.as_deref(),
+        context,
+    )?;
+
+    if as_json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&result)
+                .map_err(|error| format!("could not encode diff output: {error}"))?
+        );
+    } else if result.identical {
+        println!(
+            "No differences between '{}' ({}) and {}.",
+            result.name, result.base_revision, result.target_label
+        );
+    } else {
+        print!("{}", result.unified);
+    }
+    Ok(())
+}
+
 fn push_tag_values(tags: &mut Vec<String>, raw: &str) -> Result<(), String> {
     for part in raw.split(',') {
         tags.push(store::normalize_tag(part)?);
@@ -668,10 +747,14 @@ fn require_non_empty_value<'a>(flag: &str, value: &'a str) -> Result<&'a str, St
     Ok(value)
 }
 
-fn parse_positive_usize(flag: &str, value: &str) -> Result<usize, String> {
-    let parsed = value
+fn parse_usize(flag: &str, value: &str) -> Result<usize, String> {
+    value
         .parse::<usize>()
-        .map_err(|_| format!("invalid integer for {flag}: '{value}'"))?;
+        .map_err(|_| format!("invalid integer for {flag}: '{value}'"))
+}
+
+fn parse_positive_usize(flag: &str, value: &str) -> Result<usize, String> {
+    let parsed = parse_usize(flag, value)?;
     if parsed == 0 {
         return Err(format!("{flag} must be at least 1"));
     }
@@ -686,9 +769,10 @@ fn print_help() {
            expander-mcp setup [options]       Detect, configure, and verify agent clients\n\
            expander-mcp set <name> <prompt>   Save or replace a prompt\n\
            expander-mcp get <name> [args]     Print an expanded prompt\n\
-           expander-mcp show <name>           Print a prompt's template and its blanks\n\
-           expander-mcp list [options]        List, search, or paginate saved prompts\n\
+           expander-mcp show <name>           Print a prompt's template, tags, and blanks\n\
+           expander-mcp list [options]        List, filter, or paginate saved prompts\n\
            expander-mcp history <name>        List saved backup revisions for a prompt\n\
+           expander-mcp diff <name> [rev]     Diff current prompt against a backup revision\n\
            expander-mcp restore <name>        Restore a prompt from backup history\n\
            expander-mcp export [options]      Export prompts as a JSON bundle\n\
            expander-mcp import [path] [opts]  Import prompts from a JSON bundle\n\

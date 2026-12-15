@@ -1,3 +1,4 @@
+use crate::diff::{self, DiffStats};
 use serde::Serialize;
 use std::env;
 use std::fs::{self, OpenOptions};
@@ -81,6 +82,18 @@ pub struct RestoreOutcome {
     pub version: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub previous_version: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct PromptDiff {
+    pub name: String,
+    pub base_revision: String,
+    pub base_version: String,
+    pub target_label: String,
+    pub target_version: String,
+    pub identical: bool,
+    pub stats: DiffStats,
+    pub unified: String,
 }
 
 #[derive(Debug, Clone)]
@@ -507,6 +520,62 @@ impl PromptStore {
         })
     }
 
+    /// Computes a unified diff from a saved backup revision (defaults to latest backup)
+    /// to the current prompt text, or to another saved backup revision when `against` is set.
+    pub fn diff(
+        &self,
+        name: &str,
+        revision: Option<&str>,
+        against: Option<&str>,
+        context_lines: usize,
+    ) -> Result<PromptDiff, String> {
+        validate_name(name)?;
+        if let Some(selector) = revision {
+            validate_revision_selector(selector)?;
+        }
+        if let Some(selector) = against {
+            validate_revision_selector(selector)?;
+        }
+
+        let candidates = self.revision_candidates(name)?;
+        if candidates.is_empty() {
+            return Err(format!("no backup history found for prompt '{name}'"));
+        }
+
+        let base = select_revision_candidate(name, &candidates, revision)?;
+        let base_text = read_revision_text(name, base)?;
+
+        let (target_label, target_text) = match against {
+            None => ("current".to_string(), self.get(name)?),
+            Some(selector) => {
+                let target = select_revision_candidate(name, &candidates, Some(selector))?;
+                (
+                    target.info.revision.clone(),
+                    read_revision_text(name, target)?,
+                )
+            }
+        };
+
+        let result = diff::unified_diff(
+            &format!("{name} ({})", base.info.revision),
+            &base_text,
+            &format!("{name} ({target_label})"),
+            &target_text,
+            context_lines,
+        );
+
+        Ok(PromptDiff {
+            name: name.to_string(),
+            base_revision: base.info.revision.clone(),
+            base_version: version(&base_text),
+            target_label,
+            target_version: version(&target_text),
+            identical: result.identical,
+            stats: result.stats,
+            unified: result.unified,
+        })
+    }
+
     fn record_backup(&self, name: &str, existing: &[u8]) -> Result<(), String> {
         let backup = self.backup_path_for(name);
         ensure_not_symlink(&backup, &format!("backup for prompt '{name}'"))?;
@@ -730,6 +799,46 @@ fn version_bytes(bytes: &[u8]) -> String {
         (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3)
     });
     format!("{hash:016x}")
+}
+
+fn select_revision_candidate<'a>(
+    name: &str,
+    candidates: &'a [RevisionCandidate],
+    selector: Option<&str>,
+) -> Result<&'a RevisionCandidate, String> {
+    match selector {
+        None => Ok(&candidates[0]),
+        Some(selector) => candidates
+            .iter()
+            .find(|candidate| {
+                candidate.info.revision == selector || candidate.info.version == selector
+            })
+            .ok_or_else(|| {
+                format!("backup revision '{selector}' was not found for prompt '{name}'")
+            }),
+    }
+}
+
+fn read_revision_text(name: &str, candidate: &RevisionCandidate) -> Result<String, String> {
+    ensure_not_symlink(
+        &candidate.path,
+        &format!(
+            "backup revision '{}' for prompt '{name}'",
+            candidate.info.revision
+        ),
+    )?;
+    let bytes = fs::read(&candidate.path).map_err(|error| {
+        format!(
+            "could not read backup revision '{}' for prompt '{name}': {error}",
+            candidate.info.revision
+        )
+    })?;
+    String::from_utf8(bytes).map_err(|_| {
+        format!(
+            "backup revision '{}' for prompt '{name}' is corrupted (not valid UTF-8)",
+            candidate.info.revision
+        )
+    })
 }
 
 fn revision_from_bytes(revision: String, bytes: &[u8]) -> PromptRevision {
@@ -1706,5 +1815,91 @@ mod tests {
                     .is_err()
             );
         }
+    }
+
+    #[test]
+    fn diffs_current_prompt_against_latest_and_specific_backup_revisions() {
+        let test = TestStore::new();
+        let store = &test.store;
+
+        store
+            .set("review", "Line 1\nFocus on speed.\nLine 3")
+            .unwrap();
+        // No backup yet.
+        assert!(
+            store
+                .diff("review", None, None, diff::DEFAULT_CONTEXT_LINES)
+                .unwrap_err()
+                .contains("no backup history")
+        );
+
+        store
+            .set("review", "Line 1\nFocus on security.\nLine 3")
+            .unwrap();
+        store
+            .set(
+                "review",
+                "Line 1\nFocus on security.\nLine 3\nCite exact lines.",
+            )
+            .unwrap();
+
+        let history = store.history("review", None).unwrap();
+        assert_eq!(history.len(), 2);
+
+        // Default diff compares latest backup (v2) to current (v3).
+        let latest = store
+            .diff("review", None, None, diff::DEFAULT_CONTEXT_LINES)
+            .unwrap();
+        assert!(!latest.identical);
+        assert_eq!(latest.base_revision, history[0].revision);
+        assert_eq!(latest.target_label, "current");
+        assert_eq!(latest.stats.additions, 1);
+        assert_eq!(latest.stats.deletions, 0);
+        assert!(latest.unified.contains("+Cite exact lines."));
+
+        // Diff against oldest revision by version hash.
+        let oldest = store
+            .diff(
+                "review",
+                Some(&history[1].version),
+                None,
+                diff::DEFAULT_CONTEXT_LINES,
+            )
+            .unwrap();
+        assert_eq!(oldest.base_revision, history[1].revision);
+        assert_eq!(oldest.stats.additions, 2);
+        assert_eq!(oldest.stats.deletions, 1);
+        assert!(oldest.unified.contains("-Focus on speed."));
+        assert!(oldest.unified.contains("+Focus on security."));
+
+        // Diff between two historical revisions (oldest -> newest backup).
+        let rev_to_rev = store
+            .diff(
+                "review",
+                Some(&history[1].revision),
+                Some(&history[0].revision),
+                1,
+            )
+            .unwrap();
+        assert_eq!(rev_to_rev.target_label, history[0].revision);
+        assert_eq!(rev_to_rev.stats.additions, 1);
+        assert_eq!(rev_to_rev.stats.deletions, 1);
+
+        // Diffing identical text reports identical = true and empty unified output.
+        store
+            .set(
+                "review",
+                "Line 1\nFocus on security.\nLine 3\nCite exact lines.",
+            )
+            .unwrap();
+        let same = store
+            .diff("review", None, None, diff::DEFAULT_CONTEXT_LINES)
+            .unwrap();
+        assert!(same.identical);
+        assert!(same.unified.is_empty());
+
+        // Invalid selector fails cleanly.
+        assert!(store.diff("review", Some("../evil"), None, 3).is_err());
+        assert!(store.diff("review", Some("missing-rev"), None, 3).is_err());
     }
 }

@@ -1,3 +1,4 @@
+use crate::diff;
 use crate::store::{self, ListQuery, PromptMetadata, PromptStore};
 use crate::template::{self, Placeholder};
 use serde_json::{Value, json};
@@ -219,6 +220,17 @@ fn tools() -> Vec<Value> {
                 "expected_version":{"type":"string","description":"Optional version returned by get_prompt. The restore fails if the prompt changed since then."}
             },"required":["name"],"additionalProperties":false}
         }),
+        json!({
+            "name":"prompt_diff",
+            "title":"Diff prompt",
+            "description":"Compare a prompt's current text against its latest backup or a specific revision ID or version hash, returning a unified diff and line change statistics.",
+            "inputSchema":{"type":"object","properties":{
+                "name":{"type":"string","description":"Saved prompt name"},
+                "revision":{"type":"string","description":"Optional base revision ID or version hash from prompt_history. Defaults to the latest backup."},
+                "against":{"type":"string","description":"Optional target revision ID or version hash to compare against instead of the current prompt."},
+                "context":{"type":"integer","minimum":0,"description":"Number of unchanged context lines around each change (default 3)."}
+            },"required":["name"],"additionalProperties":false}
+        }),
     ]
 }
 
@@ -381,6 +393,25 @@ fn execute_tool(store: &PromptStore, params: &Value) -> Result<(Value, Option<St
                 value["previous_version"] = json!(previous);
             }
             Ok((value, None))
+        }
+        "prompt_diff" => {
+            let prompt_name = required_string(&arguments, "name")?;
+            let revision = optional_non_empty_string(&arguments, "revision")?;
+            let against = optional_non_empty_string(&arguments, "against")?;
+            let context =
+                optional_usize(&arguments, "context")?.unwrap_or(diff::DEFAULT_CONTEXT_LINES);
+            let result = store.diff(prompt_name, revision, against, context)?;
+            let text = if result.identical {
+                format!(
+                    "No differences between '{}' ({}) and {}.",
+                    result.name, result.base_revision, result.target_label
+                )
+            } else {
+                result.unified.clone()
+            };
+            let value = serde_json::to_value(&result)
+                .map_err(|error| format!("could not encode diff result: {error}"))?;
+            Ok((value, Some(text)))
         }
         _ => Err(format!("unknown tool '{name}'")),
     }
@@ -611,6 +642,20 @@ fn optional_tag_filters(value: &Value) -> Result<Vec<String>, String> {
         raw.extend(many);
     }
     store::normalize_tags(raw)
+}
+
+fn optional_usize(value: &Value, key: &str) -> Result<Option<usize>, String> {
+    match value.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(field) => {
+            let Some(number) = field.as_u64() else {
+                return Err(format!("'{key}' must be a non-negative integer"));
+            };
+            usize::try_from(number)
+                .map(Some)
+                .map_err(|_| format!("'{key}' is too large"))
+        }
+    }
 }
 
 fn optional_positive_usize(value: &Value, key: &str) -> Result<Option<usize>, String> {
@@ -1021,7 +1066,7 @@ mod tests {
         assert_eq!(lines[2]["id"], 2);
         assert_eq!(lines[2]["result"], json!({}));
         assert_eq!(lines[3]["id"], 3);
-        assert_eq!(lines[3]["result"]["tools"].as_array().unwrap().len(), 7);
+        assert_eq!(lines[3]["result"]["tools"].as_array().unwrap().len(), 8);
         assert_eq!(lines[4]["id"], 4);
         assert_eq!(lines[4]["result"]["structuredContent"]["saved"], true);
         assert_eq!(lines[5]["id"], 5);
@@ -1333,5 +1378,67 @@ mod tests {
             json!({"name":"list_prompts","arguments":{"tag":"bad tag"}}),
         );
         assert_eq!(bad_tag_val["isError"], true);
+    }
+
+    #[test]
+    fn prompt_diff_tool_compares_revisions_and_validates_inputs() {
+        let store = store();
+        save(&store, "review", "Line 1\nCheck speed.\nLine 3");
+        save(&store, "review", "Line 1\nCheck security.\nLine 3");
+        save(
+            &store,
+            "review",
+            "Line 1\nCheck security.\nLine 3\nAdd tests.",
+        );
+
+        let hist = call(
+            &store,
+            "tools/call",
+            json!({"name":"prompt_history","arguments":{"name":"review"}}),
+        );
+        let revisions = hist["structuredContent"]["revisions"].as_array().unwrap();
+        let oldest = revisions[1]["revision"].as_str().unwrap();
+
+        let latest_diff = call(
+            &store,
+            "tools/call",
+            json!({"name":"prompt_diff","arguments":{"name":"review"}}),
+        );
+        let sc = &latest_diff["structuredContent"];
+        assert_eq!(sc["identical"], false);
+        assert_eq!(sc["stats"]["additions"], 1);
+        assert_eq!(sc["stats"]["deletions"], 0);
+        assert!(
+            latest_diff["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("+Add tests.")
+        );
+
+        let oldest_diff = call(
+            &store,
+            "tools/call",
+            json!({"name":"prompt_diff","arguments":{"name":"review","revision":oldest,"context":0}}),
+        );
+        let oldest_sc = &oldest_diff["structuredContent"];
+        assert_eq!(oldest_sc["base_revision"], oldest);
+        assert_eq!(oldest_sc["stats"]["additions"], 2);
+        assert_eq!(oldest_sc["stats"]["deletions"], 1);
+        assert!(
+            oldest_sc["unified"]
+                .as_str()
+                .unwrap()
+                .contains("-Check speed.")
+        );
+
+        // Invalid context or selector returns isError.
+        for bad in [
+            json!({"name":"prompt_diff","arguments":{"name":"review","context":-1}}),
+            json!({"name":"prompt_diff","arguments":{"name":"review","revision":""}}),
+            json!({"name":"prompt_diff","arguments":{"name":"review","revision":"missing"}}),
+        ] {
+            let err = call(&store, "tools/call", bad);
+            assert_eq!(err["isError"], true);
+        }
     }
 }
