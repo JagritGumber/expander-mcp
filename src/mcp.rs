@@ -1,6 +1,7 @@
 use crate::diff;
 use crate::inspect;
 use crate::lint;
+use crate::search::{self, SearchOptions};
 use crate::store::{self, ListQuery, PromptMetadata, PromptStore};
 use crate::template::{self, Placeholder};
 use serde_json::{Value, json};
@@ -269,6 +270,17 @@ fn tools() -> Vec<Value> {
                 "name":{"type":"string","description":"Optional saved prompt name; omit to lint all saved prompts"}
             },"additionalProperties":false}
         }),
+        json!({
+            "name":"prompt_search",
+            "title":"Search prompts",
+            "description":"Perform deterministic ranked search across saved prompts, scoring exact name, prefix, tag, description, and body matches with snippet extraction and lexicographical tie-breaking.",
+            "inputSchema":{"type":"object","properties":{
+                "query":{"type":"string","description":"Non-empty search query"},
+                "tag":{"type":"string","description":"Optional single tag filter"},
+                "tags":{"type":"array","items":{"type":"string"},"description":"Optional list of tags; prompts must match every listed tag"},
+                "limit":{"type":"integer","minimum":1,"description":"Optional maximum number of ranked results to return"}
+            },"required":["query"],"additionalProperties":false}
+        }),
     ]
 }
 
@@ -499,6 +511,22 @@ fn execute_tool(store: &PromptStore, params: &Value) -> Result<(Value, Option<St
             let report = lint::lint_store(store, prompt_name)?;
             let value = serde_json::to_value(&report)
                 .map_err(|error| format!("could not encode lint report: {error}"))?;
+            Ok((value, None))
+        }
+        "prompt_search" => {
+            let query = required_string(&arguments, "query")?;
+            let tags = optional_tag_filters(&arguments)?;
+            let limit = optional_positive_usize(&arguments, "limit")?;
+            let report = search::search_prompts(
+                store,
+                &SearchOptions {
+                    query,
+                    tags: &tags,
+                    limit,
+                },
+            )?;
+            let value = serde_json::to_value(&report)
+                .map_err(|error| format!("could not encode search report: {error}"))?;
             Ok((value, None))
         }
         _ => Err(format!("unknown tool '{name}'")),
@@ -1166,7 +1194,7 @@ mod tests {
         assert_eq!(lines[2]["id"], 2);
         assert_eq!(lines[2]["result"], json!({}));
         assert_eq!(lines[3]["id"], 3);
-        assert_eq!(lines[3]["result"]["tools"].as_array().unwrap().len(), 12);
+        assert_eq!(lines[3]["result"]["tools"].as_array().unwrap().len(), 13);
         assert_eq!(lines[4]["id"], 4);
         assert_eq!(lines[4]["result"]["structuredContent"]["saved"], true);
         assert_eq!(lines[5]["id"], 5);
@@ -1778,5 +1806,63 @@ mod tests {
             json!({"name":"prompt_lint","arguments":{"name":""}}),
         );
         assert_eq!(bad_name["isError"], true);
+    }
+
+    #[test]
+    fn prompt_search_tool_ranks_matches_and_validates_inputs() {
+        let store = store();
+        save(&store, "rust", "General systems guide.");
+        save(&store, "rust-review", "Review code for safety.");
+        call(
+            &store,
+            "tools/call",
+            json!({
+                "name":"set_prompt",
+                "arguments":{
+                    "name":"audit-guide",
+                    "prompt":"Inspect memory boundaries carefully.",
+                    "tags":["rust","security"]
+                }
+            }),
+        );
+        save(&store, "notes", "Keep rust lifetimes explicit.");
+
+        let res = call(
+            &store,
+            "tools/call",
+            json!({"name":"prompt_search","arguments":{"query":"rust","limit":3}}),
+        );
+        let sc = &res["structuredContent"];
+        assert_eq!(sc["total"], 4);
+        let hits = sc["results"].as_array().unwrap();
+        assert_eq!(hits.len(), 3);
+        assert_eq!(hits[0]["name"], "rust");
+        assert_eq!(hits[1]["name"], "rust-review");
+        assert_eq!(hits[2]["name"], "audit-guide");
+
+        let filtered = call(
+            &store,
+            "tools/call",
+            json!({"name":"prompt_search","arguments":{"query":"memory","tag":"security"}}),
+        );
+        assert_eq!(filtered["structuredContent"]["total"], 1);
+        assert_eq!(
+            filtered["structuredContent"]["results"][0]["name"],
+            "audit-guide"
+        );
+
+        let empty_query = call(
+            &store,
+            "tools/call",
+            json!({"name":"prompt_search","arguments":{"query":"   "}}),
+        );
+        assert_eq!(empty_query["isError"], true);
+
+        let bad_limit = call(
+            &store,
+            "tools/call",
+            json!({"name":"prompt_search","arguments":{"query":"rust","limit":0}}),
+        );
+        assert_eq!(bad_limit["isError"], true);
     }
 }

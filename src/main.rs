@@ -7,6 +7,7 @@ mod fuzz_tests;
 mod inspect;
 mod lint;
 mod mcp;
+mod search;
 mod setup;
 mod store;
 mod template;
@@ -51,6 +52,7 @@ fn run() -> Result<(), String> {
         "show" => cli_show(&rest),
         "inspect" => cli_inspect(&rest),
         "lint" => cli_lint(&rest),
+        "search" => cli_search(&rest),
         "list" | "ls" => cli_list(&rest),
         "rename" | "mv" => cli_rename(&rest),
         "copy" | "cp" | "clone" => cli_copy(&rest),
@@ -427,6 +429,80 @@ fn cli_lint(args: &[String]) -> Result<(), String> {
             "lint found {} warning(s) under --strict",
             report.summary.warnings
         ));
+    }
+    Ok(())
+}
+
+fn cli_search(args: &[String]) -> Result<(), String> {
+    let mut query_parts: Vec<String> = Vec::new();
+    let mut tags: Vec<String> = Vec::new();
+    let mut limit: Option<usize> = None;
+    let mut as_json = false;
+    let mut passthrough = false;
+
+    let mut index = 0;
+    while index < args.len() {
+        let arg = args[index].as_str();
+        if passthrough {
+            query_parts.push(arg.to_string());
+            index += 1;
+            continue;
+        }
+        if arg == "--" {
+            passthrough = true;
+            index += 1;
+        } else if arg == "--json" {
+            as_json = true;
+            index += 1;
+        } else if arg == "--tag" || arg == "-t" {
+            let value = take_flag_value(arg, args.get(index + 1))?;
+            push_tag_values(&mut tags, value)?;
+            index += 2;
+        } else if let Some(value) = arg.strip_prefix("--tag=") {
+            push_tag_values(&mut tags, require_non_empty_value("--tag", value)?)?;
+            index += 1;
+        } else if arg == "--limit" {
+            let value = args
+                .get(index + 1)
+                .ok_or_else(|| "missing value for --limit".to_string())?;
+            limit = Some(parse_positive_usize("--limit", value)?);
+            index += 2;
+        } else if let Some(value) = arg.strip_prefix("--limit=") {
+            limit = Some(parse_positive_usize("--limit", value)?);
+            index += 1;
+        } else if arg.starts_with('-') {
+            return Err(format!("unknown argument '{arg}' for search"));
+        } else {
+            query_parts.push(arg.to_string());
+            index += 1;
+        }
+    }
+
+    let query = query_parts.join(" ");
+    if query.trim().is_empty() {
+        return Err(
+            "usage: expander-mcp search <query...> [--tag <t> ...] [--limit <n>] [--json]".into(),
+        );
+    }
+
+    let store = PromptStore::from_environment()?;
+    let report = search::search_prompts(
+        &store,
+        &search::SearchOptions {
+            query: &query,
+            tags: &tags,
+            limit,
+        },
+    )?;
+
+    if as_json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&report)
+                .map_err(|error| format!("could not encode search output: {error}"))?
+        );
+    } else {
+        print!("{}", search::format_human(&report));
     }
     Ok(())
 }
@@ -1063,6 +1139,7 @@ fn print_help() {
            expander-mcp show <name>           Print a prompt's template, tags, and blanks\n\
            expander-mcp inspect <name>        Inspect template variables, includes, and history\n\
            expander-mcp lint [name] [opts]    Lint prompts for include, placeholder, and tag issues\n\
+           expander-mcp search <query> [opts] Rank prompts by name, prefix, tag, and body matches\n\
            expander-mcp list [options]        List, filter, or paginate saved prompts\n\
            expander-mcp rename <from> <to>    Atomically rename a prompt and its history\n\
            expander-mcp copy <from> <to>      Atomically copy a prompt to a new name\n\

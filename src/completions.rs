@@ -202,6 +202,14 @@ const COMMANDS: &[CommandSpec] = &[
         ],
     },
     CommandSpec {
+        name: "search",
+        aliases: &[],
+        description: "Rank prompts by exact name, prefix, tag, and body matches",
+        completes_prompt_names: false,
+        positional_choices: &[],
+        flags: &[FLAG_TAG, FLAG_LIMIT, FLAG_JSON],
+    },
+    CommandSpec {
         name: "list",
         aliases: &["ls"],
         description: "List, filter, or paginate saved prompts",
