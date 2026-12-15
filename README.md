@@ -59,7 +59,7 @@ Expander is also a standard Agent Skill, so [skills.sh](https://skills.sh) can i
 npx skills add JagritGumber/expander-mcp --skill xp --global
 ```
 
-This interactively detects and selects installed harnesses. MCP and Agent Skills solve different layers: the skill teaches the agent what `xp` means, while the MCP registration provides the eleven local tools.
+This interactively detects and selects installed harnesses. MCP and Agent Skills solve different layers: the skill teaches the agent what `xp` means, while the MCP registration provides the thirteen local tools.
 
 ## Use
 
@@ -136,14 +136,18 @@ The same library is available without an agent:
 ```sh
 expander-mcp set review-prompt --tag rust --tag security "Review this change carefully."
 expander-mcp list
+expander-mcp search security --tag rust --json
 expander-mcp get review-prompt
+expander-mcp render review-prompt --trace --json
 expander-mcp show review-prompt
 expander-mcp inspect review-prompt --json
+expander-mcp lint --strict --json
 expander-mcp rename review-prompt rust-review
 expander-mcp copy rust-review rust-review-template
 expander-mcp history rust-review
 expander-mcp diff rust-review
 expander-mcp restore rust-review
+expander-mcp prune --keep 5 --dry-run
 expander-mcp doctor
 expander-mcp completions bash
 expander-mcp delete rust-review-template
@@ -165,6 +169,27 @@ expander-mcp inspect review-prompt
 expander-mcp inspect review-prompt --json
 ```
 
+Lint a single prompt or the entire library statically for dangling includes, include cycles, malformed placeholders, duplicate or empty frontmatter tags, and unused default overrides (pass `--strict` to exit non-zero on warnings too):
+
+```sh
+expander-mcp lint
+expander-mcp lint review-prompt --strict --json
+```
+
+Render a prompt with deterministic trace/explain output showing the expanded include chain, resolved named and positional variables, defaults used, unresolved blanks, and output line/char/byte statistics:
+
+```sh
+expander-mcp render review-prompt --trace FILE=src/auth.rs
+expander-mcp render review-prompt --trace --json FILE=src/auth.rs
+```
+
+Run deterministic ranked search scoring exact name, prefix, tag, description, and body matches with UTF-8-safe snippet extraction and lexicographical tie-breaking:
+
+```sh
+expander-mcp search security
+expander-mcp search "memory safety" --tag rust --limit 5 --json
+```
+
 Rename or copy prompts atomically with collision and symlink guards (pass `--force` to replace an existing destination after backing it up; `rename` also migrates backup history):
 
 ```sh
@@ -182,7 +207,7 @@ expander-mcp completions zsh > ~/.zfunc/_expander-mcp
 expander-mcp completions fish > ~/.config/fish/completions/expander-mcp.fish
 ```
 
-Inspect backup revisions, diff current text against any saved revision (or between two revisions), and restore with optimistic locking:
+Inspect backup revisions, diff current text against any saved revision (or between two revisions), restore with optimistic locking, and prune older backup snapshots safely while preserving active prompts and a minimum retention bound (`--keep >= 1`):
 
 ```sh
 expander-mcp history review-prompt --limit 10 --json
@@ -190,6 +215,8 @@ expander-mcp diff review-prompt
 expander-mcp diff review-prompt 000001-0123456789abcdef --context 2
 expander-mcp diff review-prompt --revision 000001-0123456789abcdef --against 000002-fedcba9876543210 --json
 expander-mcp restore review-prompt --revision 000001-0123456789abcdef --expected-version <current-version>
+expander-mcp prune --keep 5 --dry-run --json
+expander-mcp prune review-prompt --keep 5 --json
 ```
 
 Export and import portable JSON prompt bundles (with `--tag` filtering, `--dry-run` previews, and `--on-conflict skip|overwrite|fail`, defaulting to `fail`):
@@ -224,6 +251,8 @@ Prompts live in `$XDG_DATA_HOME/expander-mcp/prompts` or `~/.local/share/expande
 - `expand_prompt(name, arguments?)`: resolves `{{> prompt_name}}` includes, strips frontmatter, expands placeholders in a single pass, and returns `prompt` plus any `unresolved` blanks
 - `get_prompt(name)`: returns the template body, `tags`, optional `description`, `includes` (when present), `placeholders`, `positional` forms, `version`, and any template `warnings`
 - `prompt_inspect(name)`: inspects a prompt and returns `positional_arg_count`, `uses_all_arguments`, `positional`, `named_variables`, `defaults`, `tags`, `includes`, `missing_includes`, optional `include_error`, `backup_history_count`, and `warnings`
+- `prompt_lint(name?)`: statically lints one prompt or the entire library for dangling includes, include cycles, malformed placeholders, duplicate or empty tags, and unused default overrides
+- `prompt_search(query, tag?, tags?, limit?)`: performs deterministic ranked search scoring exact name, prefix, tag, description, and body matches with snippet extraction and lexicographical tie-breaking
 - `list_prompts(prefix?, query?, tag?, tags?, cursor?, limit?)`: returns filtered, sorted `prompts` (with `tags` when present), `total`, and `nextCursor` when more pages exist
 - `rename_prompt(from, to, overwrite?)`: atomically renames a prompt and migrates its backup history, refusing collisions unless `overwrite` is true
 - `copy_prompt(from, to, overwrite?)`: atomically copies a prompt with its frontmatter metadata, refusing collisions unless `overwrite` is true
