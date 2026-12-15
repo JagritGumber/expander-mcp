@@ -59,7 +59,7 @@ Expander is also a standard Agent Skill, so [skills.sh](https://skills.sh) can i
 npx skills add JagritGumber/expander-mcp --skill xp --global
 ```
 
-This interactively detects and selects installed harnesses. MCP and Agent Skills solve different layers: the skill teaches the agent what `xp` means, while the MCP registration provides the four local tools.
+This interactively detects and selects installed harnesses. MCP and Agent Skills solve different layers: the skill teaches the agent what `xp` means, while the MCP registration provides the five local tools.
 
 ## Use
 
@@ -78,13 +78,13 @@ Invocation syntax is owned by each harness, not MCP. Codex uses the modern `$xp`
 
 Saved prompts can use these placeholders:
 
-- `$ARGUMENTS` or `{{args}}` — all invocation arguments
-- `$1` through `$9` — whitespace-separated positional arguments
-- `{{NAME}}` — a required blank, filled by a `NAME=value` argument
-- `{{NAME?}}` — an optional blank
-- `{{NAME=default}}` — a blank with a default, used everywhere `NAME` appears
+- `$ARGUMENTS` or `{{args}}`: all invocation arguments
+- `$1` through `$9`: whitespace-separated positional arguments (multi-digit tokens such as `$100` stay untouched)
+- `{{NAME}}`: a required blank, filled by a `NAME=value` argument
+- `{{NAME?}}`: an optional blank
+- `{{NAME=default}}`: a blank with a default, used everywhere `NAME` appears
 
-Blank names are UPPER_SNAKE_CASE. Add `: hint` to any blank to say what belongs there. Defaults are literal text and cannot contain `:`, and `NAME=value` values cannot contain spaces. Other double-brace text, such as `{{ title }}`, `{{color: "red"}}`, or a lowercase `{{name}}`, is left as written, so code and template examples in your prompts are safe.
+Blank names are UPPER_SNAKE_CASE. Add `: hint` to any blank to say what belongs there. Defaults are literal text and cannot contain `:`. Wrap `NAME=value` values containing spaces in quotes (for example `FILE="src/my file.rs"` or `FOCUS='error handling'`). Other double-brace text, such as `{{ title }}`, `{{color: "red"}}`, or a lowercase `{{name}}`, is left as written, so code and template examples in your prompts are safe.
 
 ```text
 /xp set focused-review Review {{FILE: the file or diff to review}} with emphasis on {{FOCUS=security}}. {{NOTES?}}
@@ -119,9 +119,9 @@ Prompts live in `$XDG_DATA_HOME/expander-mcp/prompts` or `~/.local/share/expande
 
 ## MCP tools
 
-- `set_prompt(name, prompt, expected_version?)` — the save fails if `expected_version` no longer matches
-- `expand_prompt(name, arguments?)` — returns the expanded `prompt` and any `unresolved` blanks
-- `get_prompt(name)` — returns the raw template, its `placeholders`, its `positional` forms, and its `version`
+- `set_prompt(name, prompt, expected_version?)`: the save fails if `expected_version` no longer matches
+- `expand_prompt(name, arguments?)`: returns the expanded `prompt` and any `unresolved` blanks
+- `get_prompt(name)`: returns the raw template, its `placeholders`, its `positional` forms, and its `version`
 - `list_prompts()`
 - `delete_prompt(name)`
 
@@ -150,20 +150,29 @@ Generic stdio configuration:
 }
 ```
 
-## Build
+## Build and development
 
 ```sh
-cargo build --release
-cargo test
+cargo fmt --check
+cargo clippy --locked --all-targets -- -D warnings
+cargo test --locked --all-targets
+cargo build --release --locked
 ```
 
-Requires Rust 1.85 or newer. The server uses newline-delimited JSON-RPC over stdio and has only `serde` and `serde_json` as dependencies.
+Requires Rust 1.85 or newer (Rust 2024 edition). The server uses newline-delimited JSON-RPC 2.0 over stdio and has only `serde` and `serde_json` as dependencies.
+
+To test CLI or MCP commands against an isolated prompt directory without touching your personal prompts:
+
+```sh
+EXPANDER_MCP_DIR=/tmp/expander-dev cargo run -- set demo "Review {{FILE}} for {{FOCUS=security}}."
+EXPANDER_MCP_DIR=/tmp/expander-dev cargo run -- expand demo FILE="src/main.rs"
+```
 
 ## Privacy and safety
 
 - Prompts never leave your computer through Expander.
 - Expander does not execute prompt text; the connected agent decides how to act on it under that agent's normal permissions.
-- Prompt names are restricted to safe filename characters.
+- Prompt names are restricted to safe cross-platform filename characters, and prompt and backup writes are atomic and refuse symbolic links.
 - Deletion is a separate MCP tool and the installed adapters require explicit intent.
 
 ## License
