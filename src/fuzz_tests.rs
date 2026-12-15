@@ -2,9 +2,11 @@ use crate::bundle::{ConflictMode, export_bundle, import_bundle};
 use crate::completions::{self, Shell};
 use crate::diff::{self, DiffOp};
 use crate::inspect;
+use crate::lint::{self, LintSeverity};
 use crate::mcp;
+use crate::search::{self, SearchOptions};
 use crate::store::{self, PromptMetadata, PromptStore};
-use crate::template::{self, IncludeError};
+use crate::template::{self, IncludeError, VarSource};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::env;
@@ -896,5 +898,420 @@ fn fuzz_completions_shell_parser_and_determinism() {
         let script = completions::generate(shell);
         assert_eq!(script, completions::generate(shell));
         assert!(!script.contains('\u{2014}'));
+    }
+}
+
+#[test]
+fn fuzz_prompt_linter_invariants() {
+    let mut rng = Rng::new(0x5A17_11A7_C0DE_0005);
+
+    // 1. Arbitrary fuzz templates and malformed frontmatter never panic and are deterministic.
+    let frontmatter_atoms = [
+        "---\n",
+        "tags: [rust, RUST, ]\n",
+        "tags: []\n",
+        "tags:\n  - alpha\n  - \n  - ALPHA\n",
+        "tags: [bad tag!]\n",
+        "description: Demo\n",
+        "",
+    ];
+    for iter in 0..40 {
+        let store = FuzzStore::new();
+        for p in 0..4 {
+            let name = format!("p{p}");
+            let mut body = String::new();
+            if rng.range(2) == 0 {
+                body.push_str(rng.pick(&frontmatter_atoms));
+                body.push_str(rng.pick(&frontmatter_atoms));
+                body.push_str("---\n");
+            }
+            body.push_str(&random_prompt(&mut rng, 14));
+            if rng.range(3) == 0 {
+                let target = format!("p{}", rng.range(6));
+                body.push_str(&format!(" {{{{> {target}}}}}"));
+            }
+            if body.trim().is_empty() {
+                body.push_str("ok");
+            }
+            store.0.set(&name, &body).unwrap();
+        }
+        let first = lint::lint_store(&store.0, None).unwrap();
+        let second = lint::lint_store(&store.0, None).unwrap();
+        assert_eq!(first, second, "non-deterministic lint on iter {iter}");
+        assert_eq!(
+            first.summary.errors,
+            first
+                .diagnostics
+                .iter()
+                .filter(|d| d.severity == LintSeverity::Error)
+                .count()
+        );
+        assert_eq!(
+            first.summary.warnings,
+            first
+                .diagnostics
+                .iter()
+                .filter(|d| d.severity == LintSeverity::Warning)
+                .count()
+        );
+        assert_eq!(first.summary.passed, first.summary.errors == 0);
+        let _ = lint::format_human(&first);
+    }
+
+    // 2. Targeted structural invariants across generated graphs.
+    for iter in 0..30 {
+        let store = FuzzStore::new();
+        let hops = 2 + rng.range(3);
+        for i in 0..hops {
+            let next = (i + 1) % hops;
+            store
+                .0
+                .set(&format!("c{i}"), &format!("Hop {i} {{{{> c{next}}}}}"))
+                .unwrap();
+        }
+        store
+            .0
+            .set(
+                "dangling",
+                &format!("Missing {{{{> nope-{iter}}}}} and {{{{env|a}}}} {{{{env|b}}}}"),
+            )
+            .unwrap();
+        store
+            .0
+            .set(
+                "dup-tag",
+                "---\ntags: [cli, CLI, ]\n---\nValid body {{FILE}}.",
+            )
+            .unwrap();
+
+        let report = lint::lint_store(&store.0, None).unwrap();
+        assert!(!report.summary.passed);
+        assert!(
+            report
+                .diagnostics
+                .iter()
+                .any(|d| d.prompt == "c0" && d.code == "include_cycle"),
+            "iter {iter} missed cycle"
+        );
+        assert!(
+            report
+                .diagnostics
+                .iter()
+                .any(|d| d.prompt == "dangling" && d.code == "dangling_include"),
+            "iter {iter} missed dangling include"
+        );
+        assert!(
+            report
+                .diagnostics
+                .iter()
+                .any(|d| d.prompt == "dangling" && d.code == "unused_default_override"),
+            "iter {iter} missed unused default override"
+        );
+        assert!(
+            report
+                .diagnostics
+                .iter()
+                .any(|d| d.prompt == "dup-tag" && d.code == "duplicate_tag")
+        );
+        assert!(
+            report
+                .diagnostics
+                .iter()
+                .any(|d| d.prompt == "dup-tag" && d.code == "empty_tag")
+        );
+    }
+}
+
+#[test]
+fn fuzz_render_trace_parity_and_stats_invariants() {
+    let mut rng = Rng::new(0x74AC_E000_55AA_1234);
+
+    for iter in 0..80 {
+        let store = FuzzStore::new();
+        let node_count = 3 + rng.range(4);
+        // Acyclic DAG: node i can only include node j where j > i.
+        for i in (0..node_count).rev() {
+            let mut body = random_prompt(&mut rng, 10);
+            // Strip any malformed/random `{{> ...}}` so we test valid include DAGs cleanly.
+            body = body.replace("{{>", "\\{{>");
+            for j in (i + 1)..node_count {
+                if rng.range(3) == 0 {
+                    body.push_str(&format!("\n{{{{> n{j}}}}}"));
+                }
+            }
+            if body.trim().is_empty() {
+                body.push_str("body");
+            }
+            store.0.set(&format!("n{i}"), &body).unwrap();
+        }
+
+        let arguments = random_args(&mut rng, 8);
+        let mut named = HashMap::new();
+        if rng.range(2) == 0 {
+            named.insert("FILE".to_string(), "src/main.rs".to_string());
+        }
+        if rng.range(2) == 0 {
+            named.insert("env".to_string(), "prod".to_string());
+        }
+
+        let plain = store.0.expand_prompt("n0", &arguments, &named);
+        let traced = store.0.render_traced("n0", &arguments, &named);
+        match (plain, traced) {
+            (Ok(exp), Ok(trace)) => {
+                assert_eq!(trace.rendered, exp.text, "rendered mismatch on iter {iter}");
+                assert_eq!(
+                    trace.unresolved, exp.unresolved,
+                    "unresolved mismatch on iter {iter}"
+                );
+                assert_eq!(trace.stats.bytes, trace.rendered.len());
+                assert_eq!(trace.stats.chars, trace.rendered.chars().count());
+                assert_eq!(trace.stats.lines, trace.rendered.lines().count());
+                assert_eq!(trace.stats.include_count, trace.include_chain.len());
+                let expected_max_depth = trace
+                    .include_chain
+                    .iter()
+                    .map(|s| s.depth)
+                    .max()
+                    .unwrap_or(0);
+                assert_eq!(trace.stats.max_include_depth, expected_max_depth);
+
+                let default_vars_from_named: Vec<(&str, &str, usize)> = trace
+                    .resolved_named
+                    .iter()
+                    .filter(|v| v.source == VarSource::Default)
+                    .map(|v| (v.name.as_str(), v.value.as_str(), v.occurrences))
+                    .collect();
+                let defaults_used: Vec<(&str, &str, usize)> = trace
+                    .defaults_used
+                    .iter()
+                    .map(|d| (d.name.as_str(), d.value.as_str(), d.occurrences))
+                    .collect();
+                assert_eq!(defaults_used, default_vars_from_named);
+
+                let second = store.0.render_traced("n0", &arguments, &named).unwrap();
+                assert_eq!(trace, second, "non-deterministic trace on iter {iter}");
+                let _ = template::format_render_trace_human(&trace);
+            }
+            (Err(_), Err(_)) => {}
+            (p, t) => panic!("parity mismatch on iter {iter}: plain={p:?}, traced={t:?}"),
+        }
+    }
+}
+
+#[test]
+fn fuzz_ranked_search_determinism_utf8_and_ranking_invariants() {
+    let mut rng = Rng::new(0x5EA8_C400_DEAD_BEEF);
+    let words = [
+        "rust",
+        "security",
+        "audit",
+        "parser",
+        "async",
+        "İstanbul",
+        "straße",
+        "漢字",
+        "🦀",
+        "performance",
+        "review",
+        "cli",
+    ];
+    let tag_pool = ["rust", "security", "audit", "cli", "docs", "perf"];
+
+    let store = FuzzStore::new();
+    for i in 0..24 {
+        let name = format!("{}-{i:02}", rng.pick(&words[..5]));
+        let mut tags = Vec::new();
+        for _ in 0..(rng.range(3)) {
+            tags.push((*rng.pick(&tag_pool)).to_string());
+        }
+        let body_len = 6 + rng.range(30);
+        let mut body = String::new();
+        for k in 0..body_len {
+            if k > 0 {
+                body.push(if k % 9 == 0 { '\n' } else { ' ' });
+            }
+            body.push_str(rng.pick(&words));
+        }
+        let meta = PromptMetadata {
+            tags,
+            description: Some(format!("Summary {} {}", rng.pick(&words), i)),
+        };
+        store
+            .0
+            .set_with_metadata(&name, &body, &meta, None)
+            .unwrap();
+    }
+
+    for iter in 0..120 {
+        let q_len = 1 + rng.range(3);
+        let mut query = String::new();
+        for k in 0..q_len {
+            if k > 0 {
+                query.push(' ');
+            }
+            query.push_str(rng.pick(&words));
+        }
+        let limit = if rng.range(2) == 0 {
+            Some(1 + rng.range(10))
+        } else {
+            None
+        };
+        let filter_tags: Vec<String> = if rng.range(3) == 0 {
+            vec![(*rng.pick(&tag_pool)).to_string()]
+        } else {
+            Vec::new()
+        };
+
+        let opts = SearchOptions {
+            query: &query,
+            tags: &filter_tags,
+            limit,
+        };
+        let first = search::search_prompts(&store.0, &opts).unwrap();
+        let second = search::search_prompts(&store.0, &opts).unwrap();
+        assert_eq!(first, second, "non-deterministic search on iter {iter}");
+        assert!(first.total >= first.results.len());
+        if let Some(lim) = limit {
+            assert!(first.results.len() <= lim);
+        }
+
+        // Strict ordering: score DESC, name ASC.
+        for pair in first.results.windows(2) {
+            let left = &pair[0];
+            let right = &pair[1];
+            assert!(
+                left.score > right.score || (left.score == right.score && left.name < right.name),
+                "ordering violated on iter {iter}: {left:?} before {right:?}"
+            );
+        }
+        let _ = search::format_human(&first);
+    }
+
+    // Controlled ranking hierarchy check across 25 random keywords.
+    for iter in 0..25 {
+        let s = FuzzStore::new();
+        let kw = format!("tok{iter}");
+        s.0.set(&kw, "Unrelated plain body.").unwrap();
+        s.0.set(&format!("{kw}-suffix"), "Unrelated plain body.")
+            .unwrap();
+        s.0.set_with_metadata(
+            "tagged-entry",
+            "Unrelated plain body.",
+            &PromptMetadata {
+                tags: vec![kw.clone()],
+                description: Some("Unrelated summary".into()),
+            },
+            None,
+        )
+        .unwrap();
+        s.0.set("body-entry", &format!("Mentions {kw} in body text."))
+            .unwrap();
+
+        let report = search::search_prompts(
+            &s.0,
+            &SearchOptions {
+                query: &kw,
+                tags: &[],
+                limit: None,
+            },
+        )
+        .unwrap();
+        let ordered: Vec<&str> = report.results.iter().map(|h| h.name.as_str()).collect();
+        assert_eq!(
+            ordered,
+            vec![
+                kw.as_str(),
+                &format!("{kw}-suffix"),
+                "tagged-entry",
+                "body-entry",
+            ]
+        );
+    }
+}
+
+#[test]
+fn fuzz_backup_pruning_state_machine_invariants() {
+    let mut rng = Rng::new(0xBACE_0099_1234_5678);
+    let store = FuzzStore::new();
+    let names = ["p-alpha", "p-beta", "p-gamma", "p-delta"];
+    let mut active_oracle: BTreeMap<String, String> = BTreeMap::new();
+
+    for step in 0..160 {
+        let name = *rng.pick(&names);
+        match rng.range(10) {
+            0..=4 => {
+                // Save / update a prompt (generating a backup when replacing an existing prompt).
+                let content = format!("Prompt {name} step {step} payload {}", rng.next_u64());
+                store.0.set(name, &content).unwrap();
+                active_oracle.insert(name.to_string(), content);
+            }
+            5 => {
+                // Delete a prompt if active (preserving backup snapshot).
+                let res = store.0.delete(name);
+                if active_oracle.remove(name).is_some() {
+                    assert!(res.is_ok());
+                } else {
+                    assert!(res.is_err());
+                }
+            }
+            6 => {
+                // Restore latest revision if history exists.
+                let hist = store.0.history(name, None).unwrap();
+                let res = store.0.restore_checked(name, None, None);
+                if hist.is_empty() {
+                    assert!(res.is_err());
+                } else {
+                    assert!(res.is_ok());
+                    let restored = store.0.get(name).unwrap();
+                    active_oracle.insert(name.to_string(), restored);
+                }
+            }
+            _ => {
+                // Always reject keep == 0 without mutating anything.
+                assert!(store.0.prune_backups(None, 0, false).is_err());
+
+                let keep = 1 + rng.range(5);
+                let target = if rng.range(2) == 0 { Some(name) } else { None };
+
+                // Snapshot history before prune.
+                let before_hist: BTreeMap<&str, Vec<_>> = names
+                    .iter()
+                    .map(|&n| (n, store.0.history(n, None).unwrap()))
+                    .collect();
+
+                // Dry run must leave every active prompt and every history snapshot untouched.
+                let dry = store.0.prune_backups(target, keep, true).unwrap();
+                assert!(dry.dry_run);
+                for &n in &names {
+                    assert_eq!(store.0.history(n, None).unwrap(), before_hist[n]);
+                }
+
+                // Real prune must match dry-run plan exactly.
+                let applied = store.0.prune_backups(target, keep, false).unwrap();
+                assert!(!applied.dry_run);
+                assert_eq!(applied.total_pruned, dry.total_pruned);
+                assert_eq!(applied.total_kept, dry.total_kept);
+                assert_eq!(applied.reclaimed_bytes, dry.reclaimed_bytes);
+                assert_eq!(applied.prompts, dry.prompts);
+
+                // Every pruned prompt retains its exact newest `min(before, keep)` history entries
+                // (counting `.history` revisions; note legacy `.bak` is only inserted if absent from history).
+                for entry in &applied.prompts {
+                    assert!(entry.kept <= keep);
+                    assert_eq!(entry.kept + entry.pruned, entry.total_before);
+                    if entry.total_before > 0 {
+                        assert!(entry.kept >= 1);
+                    }
+                    let after = store.0.history(&entry.name, None).unwrap();
+                    assert_eq!(after.len(), entry.kept);
+                    assert_eq!(after, before_hist[entry.name.as_str()][..entry.kept]);
+                }
+
+                // Active prompts must NEVER be altered or deleted by pruning.
+                for (active_name, expected_body) in &active_oracle {
+                    assert_eq!(&store.0.get(active_name).unwrap(), expected_body);
+                }
+            }
+        }
     }
 }
