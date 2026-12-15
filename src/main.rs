@@ -1,5 +1,6 @@
 mod bundle;
 mod diff;
+mod doctor;
 #[cfg(test)]
 mod fuzz_tests;
 mod mcp;
@@ -48,6 +49,7 @@ fn run() -> Result<(), String> {
         "history" => cli_history(&rest),
         "diff" => cli_diff(&rest),
         "restore" => cli_restore(&rest),
+        "doctor" => cli_doctor(&rest),
         "export" => cli_export(&rest),
         "import" => cli_import(&rest),
         "delete" | "remove" | "rm" => cli_delete(&rest),
@@ -719,6 +721,36 @@ fn cli_diff(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+fn cli_doctor(args: &[String]) -> Result<(), String> {
+    let mut as_json = false;
+    for arg in args {
+        if arg == "--json" {
+            as_json = true;
+        } else {
+            return Err("usage: expander-mcp doctor [--json]".into());
+        }
+    }
+
+    let store = PromptStore::from_environment()?;
+    let home = doctor::home_directory();
+    let report = doctor::diagnose(&store, home.as_deref());
+
+    if as_json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&report)
+                .map_err(|error| format!("could not encode doctor report: {error}"))?
+        );
+    } else {
+        print!("{}", doctor::format_human(&report));
+    }
+
+    if !report.summary.healthy {
+        return Err(format!("doctor found {} error(s)", report.summary.error));
+    }
+    Ok(())
+}
+
 fn push_tag_values(tags: &mut Vec<String>, raw: &str) -> Result<(), String> {
     for part in raw.split(',') {
         tags.push(store::normalize_tag(part)?);
@@ -776,6 +808,7 @@ fn print_help() {
            expander-mcp restore <name>        Restore a prompt from backup history\n\
            expander-mcp export [options]      Export prompts as a JSON bundle\n\
            expander-mcp import [path] [opts]  Import prompts from a JSON bundle\n\
+           expander-mcp doctor [--json]       Run read-only storage and client diagnostics\n\
            expander-mcp delete <name>         Delete a prompt\n\
            expander-mcp path                  Print the prompt directory\n\
            expander-mcp serve                 Run the stdio MCP server\n\n\
