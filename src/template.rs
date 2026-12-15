@@ -36,14 +36,13 @@ pub fn expand(prompt: &str, arguments: &str) -> Expansion {
 /// Expands `prompt` in a single pass, so substituted values are never expanded again.
 /// `named` values (from MCP `prompts/get`) take precedence over `NAME=value` tokens.
 pub fn expand_with(prompt: &str, arguments: &str, named: &HashMap<String, String>) -> Expansion {
-    let tokens: Vec<&str> = arguments.split_whitespace().collect();
-    let mut values: HashMap<&str, &str> = tokens
+    let parsed_tokens = tokenize_arguments(arguments);
+    let mut values: HashMap<&str, &str> = parsed_tokens
         .iter()
-        .filter_map(|token| token.split_once('='))
-        .filter(|(key, _)| is_key(key))
+        .filter_map(|token| token.named.as_ref().map(|(k, v)| (k.as_str(), v.as_str())))
         .collect();
     for (key, value) in named {
-        values.insert(key, value);
+        values.insert(key.as_str(), value.as_str());
     }
     let blanks = Blanks::scan(prompt);
 
@@ -55,11 +54,16 @@ pub fn expand_with(prompt: &str, arguments: &str, named: &HashMap<String, String
         text.push_str(&rest[..index]);
         rest = &rest[index..];
 
-        if let Some(after) = rest.strip_prefix("$ARGUMENTS") {
+        if let Some(after) = strip_arguments_var(rest) {
             text.push_str(arguments);
             rest = after;
         } else if let Some(position) = positional_index(rest) {
-            text.push_str(tokens.get(position - 1).copied().unwrap_or_default());
+            text.push_str(
+                parsed_tokens
+                    .get(position - 1)
+                    .map(|token| token.raw.as_str())
+                    .unwrap_or_default(),
+            );
             rest = &rest[2..];
         } else if let Some((inner, after)) = braces(rest) {
             let whole = &rest[..rest.len() - after.len()];
@@ -110,7 +114,7 @@ pub fn positional(prompt: &str) -> Vec<String> {
     let mut rest = prompt;
     while let Some(index) = rest.find(['$', '{']) {
         rest = &rest[index..];
-        let (form, skip) = if rest.starts_with("$ARGUMENTS") {
+        let (form, skip) = if strip_arguments_var(rest).is_some() {
             (Some("$ARGUMENTS".to_string()), "$ARGUMENTS".len())
         } else if let Some(position) = positional_index(rest) {
             (Some(format!("${position}")), 2)
@@ -181,11 +185,115 @@ impl Blanks {
     }
 }
 
+fn strip_arguments_var(text: &str) -> Option<&str> {
+    let after = text.strip_prefix("$ARGUMENTS")?;
+    let next = after.as_bytes().first();
+    if matches!(next, Some(b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'_')) {
+        None
+    } else {
+        Some(after)
+    }
+}
+
 fn positional_index(text: &str) -> Option<usize> {
     match text.as_bytes() {
-        [b'$', digit @ b'1'..=b'9', ..] => Some(usize::from(digit - b'0')),
+        [b'$', digit @ b'1'..=b'9', rest @ ..] if !matches!(rest.first(), Some(b'0'..=b'9')) => {
+            Some(usize::from(digit - b'0'))
+        }
         _ => None,
     }
+}
+
+struct ParsedToken {
+    raw: String,
+    named: Option<(String, String)>,
+}
+
+/// Splits an invocation argument string into positional tokens and `KEY=value` pairs.
+/// Supports quoted positional values (`"two words"`) and quoted named values
+/// (`KEY="value with spaces"` or `KEY='value with spaces'`). Apostrophes inside unquoted
+/// words (such as `don't`) and unclosed quotes are kept literally.
+fn tokenize_arguments(input: &str) -> Vec<ParsedToken> {
+    let mut tokens = Vec::new();
+    let mut rest = input;
+
+    while let Some(offset) = rest.find(|ch: char| !ch.is_whitespace()) {
+        rest = &rest[offset..];
+
+        // Case 1: Leading quote for a quoted positional argument.
+        if let Some(quote) = rest.chars().next().filter(|ch| matches!(ch, '"' | '\'')) {
+            if let Some((value, after)) = scan_quoted(&rest[1..], quote) {
+                tokens.push(ParsedToken {
+                    raw: value,
+                    named: None,
+                });
+                rest = after;
+                continue;
+            }
+        }
+
+        // Case 2: KEY="value with spaces" or KEY='value with spaces'.
+        let plain_end = rest.find(char::is_whitespace).unwrap_or(rest.len());
+        let plain_slice = &rest[..plain_end];
+        if let Some((key, after_eq)) = plain_slice.split_once('=') {
+            if is_key(key) {
+                if let Some(quote) = after_eq
+                    .chars()
+                    .next()
+                    .filter(|ch| matches!(ch, '"' | '\''))
+                {
+                    let quote_start = key.len() + 2;
+                    if let Some((value, after)) = scan_quoted(&rest[quote_start..], quote) {
+                        tokens.push(ParsedToken {
+                            raw: format!("{key}={value}"),
+                            named: Some((key.to_string(), value)),
+                        });
+                        rest = after;
+                        continue;
+                    }
+                }
+            }
+        }
+
+        // Case 3: Plain whitespace-delimited token.
+        let named = plain_slice
+            .split_once('=')
+            .filter(|(key, _)| is_key(key))
+            .map(|(key, value)| (key.to_string(), value.to_string()));
+        tokens.push(ParsedToken {
+            raw: plain_slice.to_string(),
+            named,
+        });
+        rest = &rest[plain_end..];
+    }
+
+    tokens
+}
+
+/// Scans after an opening quote until the matching closing quote followed by whitespace or EOF.
+/// Inside double quotes, `\"` and `\\` are unescaped. Returns `None` if unclosed or not
+/// terminated on a token boundary.
+fn scan_quoted(input: &str, quote: char) -> Option<(String, &str)> {
+    let mut value = String::new();
+    let mut chars = input.char_indices();
+    while let Some((index, ch)) = chars.next() {
+        if quote == '"' && ch == '\\' {
+            if let Some((_, escaped @ ('"' | '\\'))) = chars.clone().next() {
+                chars.next();
+                value.push(escaped);
+                continue;
+            }
+        }
+        if ch == quote {
+            let after = &input[index + ch.len_utf8()..];
+            if after.is_empty() || after.starts_with(char::is_whitespace) {
+                return Some((value, after));
+            }
+            return None;
+        }
+        value.push(ch);
+    }
+    None
 }
 
 /// Splits `{{inner}}rest` into `inner` and `rest`. The search stops at a newline, at the next
@@ -196,7 +304,7 @@ fn braces(text: &str) -> Option<(&str, &str)> {
     let bytes = body.as_bytes();
     for index in 0..bytes.len().min(MAX_BRACES) {
         match (bytes[index], bytes.get(index + 1)) {
-            (b'\n', _) | (b'{', Some(b'{')) => return None,
+            (b'\n' | b'\r', _) | (b'{', Some(b'{')) => return None,
             (b'}', Some(b'}')) => return Some((&body[..index], &body[index + 2..])),
             _ => {}
         }
@@ -428,5 +536,60 @@ mod tests {
             "took {:?}",
             started.elapsed()
         );
+    }
+
+    #[test]
+    fn ignores_multidigit_dollar_amounts_and_arguments_prefixes() {
+        let prompt = "Budget is $100 and $10, var is $ARGUMENTS_EXTRA, real are $1 and $ARGUMENTS.";
+        assert_eq!(positional(prompt), vec!["$1", "$ARGUMENTS"]);
+        let expansion = expand(prompt, "alpha");
+        assert_eq!(
+            expansion.text,
+            "Budget is $100 and $10, var is $ARGUMENTS_EXTRA, real are alpha and alpha."
+        );
+    }
+
+    #[test]
+    fn supports_quoted_named_and_positional_arguments() {
+        let prompt = "File={{FILE}} Focus={{FOCUS}} First=$1 Second=$2 Raw={{args}}";
+        let args = r#""two words" FILE="src/my file.rs" FOCUS='error handling'"#;
+        let expansion = expand(prompt, args);
+        assert_eq!(
+            expansion.text,
+            format!(
+                "File=src/my file.rs Focus=error handling First=two words Second=FILE=src/my file.rs Raw={args}"
+            )
+        );
+        assert!(expansion.unresolved.is_empty());
+
+        let escaped = expand("Say {{MSG}}.", r#"MSG="hello \"world\" \\ end""#);
+        assert_eq!(escaped.text, r#"Say hello "world" \ end."#);
+    }
+
+    #[test]
+    fn preserves_apostrophes_and_falls_back_on_unclosed_quotes() {
+        let apostrophe = expand("Check $1 $2.", "don't break");
+        assert_eq!(apostrophe.text, "Check don't break.");
+
+        let unclosed = expand("Focus={{FOCUS}} Next=$2", r#"FOCUS="unclosed tail"#);
+        assert_eq!(unclosed.text, r#"Focus="unclosed Next=tail"#);
+
+        let cleared = expand("Focus={{FOCUS=security}}.", r#"FOCUS="""#);
+        assert_eq!(cleared.text, "Focus=.");
+    }
+
+    #[test]
+    fn handles_crlf_empty_defaults_and_equals_in_defaults() {
+        assert!(placeholders("{{NAME\r\n}}").is_empty());
+        assert_eq!(expand("{{NAME\r\n}}", "NAME=x").text, "{{NAME\r\n}}");
+
+        assert_eq!(
+            placeholders("{{EMPTY=}} {{EXPR=a=b: equation}}"),
+            vec![
+                blank("EMPTY", false, Some(""), None),
+                blank("EXPR", false, Some("a=b"), Some("equation")),
+            ]
+        );
+        assert_eq!(expand("{{EMPTY=}}|{{EXPR=a=b}}", "").text, "|a=b");
     }
 }
