@@ -111,6 +111,73 @@ pub struct Expansion {
     pub unresolved: Vec<Placeholder>,
 }
 
+/// One include expansion edge recorded during deterministic render tracing.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct IncludeTraceStep {
+    pub from: String,
+    pub target: String,
+    pub depth: usize,
+    pub bytes: usize,
+}
+
+/// How a resolved named variable received its value during prompt rendering.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VarSource {
+    Named,
+    ArgumentToken,
+    Default,
+}
+
+/// A named variable or blank resolved during prompt rendering.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ResolvedVar {
+    pub name: String,
+    pub value: String,
+    pub source: VarSource,
+    pub occurrences: usize,
+}
+
+/// A default value applied during prompt rendering.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct DefaultUsed {
+    pub name: String,
+    pub value: String,
+    pub occurrences: usize,
+}
+
+/// A positional argument token (`$1`..`$9`, `$ARGUMENTS`, `{{args}}`) resolved during rendering.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ResolvedPositional {
+    pub token: String,
+    pub value: String,
+    pub occurrences: usize,
+}
+
+/// Output size and include depth statistics for a rendered prompt.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct RenderStats {
+    pub bytes: usize,
+    pub chars: usize,
+    pub lines: usize,
+    pub include_count: usize,
+    pub max_include_depth: usize,
+}
+
+/// Full deterministic trace of a prompt render including include chain, resolved
+/// variables, defaults used, unresolved blanks, and output statistics.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct RenderTrace {
+    pub name: String,
+    pub rendered: String,
+    pub include_chain: Vec<IncludeTraceStep>,
+    pub resolved_named: Vec<ResolvedVar>,
+    pub resolved_positional: Vec<ResolvedPositional>,
+    pub defaults_used: Vec<DefaultUsed>,
+    pub unresolved: Vec<Placeholder>,
+    pub stats: RenderStats,
+}
+
 #[cfg(test)]
 pub fn expand(prompt: &str, arguments: &str) -> Expansion {
     expand_with(prompt, arguments, &HashMap::new())
@@ -124,6 +191,7 @@ pub fn expand_with(prompt: &str, arguments: &str, named: &HashMap<String, String
         &[ResolvedSegment::Template(prompt.to_string())],
         arguments,
         named,
+        None,
     )
 }
 
@@ -138,7 +206,7 @@ pub fn resolve_includes<F>(
 where
     F: FnMut(&str) -> Result<String, String>,
 {
-    let segments = resolve_include_segments(root_name, prompt, max_depth, &mut loader)?;
+    let segments = resolve_include_segments(root_name, prompt, max_depth, &mut loader, None)?;
     let total_len: usize = segments.iter().map(ResolvedSegment::len).sum();
     let mut out = String::with_capacity(total_len);
     for segment in segments {
@@ -162,8 +230,156 @@ pub fn expand_with_includes<F>(
 where
     F: FnMut(&str) -> Result<String, String>,
 {
-    let segments = resolve_include_segments(root_name, prompt, max_depth, &mut loader)?;
-    Ok(expand_segments(&segments, arguments, named))
+    let segments = resolve_include_segments(root_name, prompt, max_depth, &mut loader, None)?;
+    Ok(expand_segments(&segments, arguments, named, None))
+}
+
+/// Like [`expand_with_includes`], but additionally captures a deterministic [`RenderTrace`]
+/// detailing the expanded include chain, resolved named and positional variables, defaults used,
+/// unresolved blanks, and rendered output statistics.
+pub fn expand_with_includes_traced<F>(
+    root_name: &str,
+    prompt: &str,
+    arguments: &str,
+    named: &HashMap<String, String>,
+    max_depth: usize,
+    mut loader: F,
+) -> Result<RenderTrace, IncludeError>
+where
+    F: FnMut(&str) -> Result<String, String>,
+{
+    let mut include_chain = Vec::new();
+    let segments = resolve_include_segments(
+        Some(root_name),
+        prompt,
+        max_depth,
+        &mut loader,
+        Some(&mut include_chain),
+    )?;
+    let mut recorder = TraceRecorder::default();
+    let expansion = expand_segments(&segments, arguments, named, Some(&mut recorder));
+    let stats = compute_render_stats(&expansion.text, &include_chain);
+
+    Ok(RenderTrace {
+        name: root_name.to_string(),
+        rendered: expansion.text,
+        include_chain,
+        resolved_named: recorder.resolved_named,
+        resolved_positional: recorder.resolved_positional,
+        defaults_used: recorder.defaults_used,
+        unresolved: expansion.unresolved,
+        stats,
+    })
+}
+
+pub fn compute_render_stats(text: &str, include_chain: &[IncludeTraceStep]) -> RenderStats {
+    RenderStats {
+        bytes: text.len(),
+        chars: text.chars().count(),
+        lines: text.lines().count(),
+        include_count: include_chain.len(),
+        max_include_depth: include_chain
+            .iter()
+            .map(|step| step.depth)
+            .max()
+            .unwrap_or(0),
+    }
+}
+
+/// Formats a human-readable render trace report for terminal output.
+pub fn format_render_trace_human(trace: &RenderTrace) -> String {
+    let mut out = String::new();
+    out.push_str(&format!("Render trace: {}\n", trace.name));
+    out.push_str(&format!(
+        "Stats: {} line(s), {} char(s), {} byte(s), {} include(s) (max depth {})\n",
+        trace.stats.lines,
+        trace.stats.chars,
+        trace.stats.bytes,
+        trace.stats.include_count,
+        trace.stats.max_include_depth
+    ));
+
+    if trace.include_chain.is_empty() {
+        out.push_str("Include chain: (none)\n");
+    } else {
+        out.push_str(&format!("Include chain ({}):\n", trace.include_chain.len()));
+        for step in &trace.include_chain {
+            out.push_str(&format!(
+                "  [depth {}] {} -> {} ({}B)\n",
+                step.depth, step.from, step.target, step.bytes
+            ));
+        }
+    }
+
+    if trace.resolved_named.is_empty() {
+        out.push_str("Resolved named vars: (none)\n");
+    } else {
+        out.push_str(&format!(
+            "Resolved named vars ({}):\n",
+            trace.resolved_named.len()
+        ));
+        for var in &trace.resolved_named {
+            let source = match var.source {
+                VarSource::Named => "named",
+                VarSource::ArgumentToken => "argument_token",
+                VarSource::Default => "default",
+            };
+            out.push_str(&format!(
+                "  {} = {:?} ({source}, {}x)\n",
+                var.name, var.value, var.occurrences
+            ));
+        }
+    }
+
+    if trace.resolved_positional.is_empty() {
+        out.push_str("Resolved positional vars: (none)\n");
+    } else {
+        out.push_str(&format!(
+            "Resolved positional vars ({}):\n",
+            trace.resolved_positional.len()
+        ));
+        for pos in &trace.resolved_positional {
+            out.push_str(&format!(
+                "  {} = {:?} ({}x)\n",
+                pos.token, pos.value, pos.occurrences
+            ));
+        }
+    }
+
+    if trace.defaults_used.is_empty() {
+        out.push_str("Defaults used: (none)\n");
+    } else {
+        out.push_str(&format!("Defaults used ({}):\n", trace.defaults_used.len()));
+        for def in &trace.defaults_used {
+            out.push_str(&format!(
+                "  {} = {:?} ({}x)\n",
+                def.name, def.value, def.occurrences
+            ));
+        }
+    }
+
+    if !trace.unresolved.is_empty() {
+        let names: Vec<String> = trace
+            .unresolved
+            .iter()
+            .map(|blank| {
+                let kind = if blank.required {
+                    "required"
+                } else {
+                    "optional"
+                };
+                format!("{} ({kind})", blank.name)
+            })
+            .collect();
+        out.push_str(&format!("Unresolved blanks: {}\n", names.join(", ")));
+    }
+
+    out.push_str("\n--- Rendered Output ---\n");
+    out.push_str(&trace.rendered);
+    if !trace.rendered.ends_with('\n') {
+        out.push('\n');
+    }
+    out
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -180,18 +396,78 @@ impl ResolvedSegment {
     }
 }
 
+#[derive(Default)]
+struct TraceRecorder {
+    resolved_named: Vec<ResolvedVar>,
+    named_index: HashMap<String, usize>,
+    defaults_used: Vec<DefaultUsed>,
+    default_index: HashMap<String, usize>,
+    resolved_positional: Vec<ResolvedPositional>,
+    positional_index: HashMap<String, usize>,
+}
+
+impl TraceRecorder {
+    fn record_named(&mut self, name: &str, value: &str, source: VarSource) {
+        if let Some(&idx) = self.named_index.get(name) {
+            self.resolved_named[idx].occurrences += 1;
+        } else {
+            self.named_index
+                .insert(name.to_string(), self.resolved_named.len());
+            self.resolved_named.push(ResolvedVar {
+                name: name.to_string(),
+                value: value.to_string(),
+                source,
+                occurrences: 1,
+            });
+        }
+        if source == VarSource::Default {
+            if let Some(&idx) = self.default_index.get(name) {
+                self.defaults_used[idx].occurrences += 1;
+            } else {
+                self.default_index
+                    .insert(name.to_string(), self.defaults_used.len());
+                self.defaults_used.push(DefaultUsed {
+                    name: name.to_string(),
+                    value: value.to_string(),
+                    occurrences: 1,
+                });
+            }
+        }
+    }
+
+    fn record_positional(&mut self, token: &str, value: &str) {
+        if let Some(&idx) = self.positional_index.get(token) {
+            self.resolved_positional[idx].occurrences += 1;
+        } else {
+            self.positional_index
+                .insert(token.to_string(), self.resolved_positional.len());
+            self.resolved_positional.push(ResolvedPositional {
+                token: token.to_string(),
+                value: value.to_string(),
+                occurrences: 1,
+            });
+        }
+    }
+}
+
 fn expand_segments(
     segments: &[ResolvedSegment],
     arguments: &str,
     named: &HashMap<String, String>,
+    mut trace: Option<&mut TraceRecorder>,
 ) -> Expansion {
     let parsed_tokens = tokenize_arguments(arguments);
-    let mut values: HashMap<&str, &str> = parsed_tokens
+    let mut values: HashMap<&str, (&str, VarSource)> = parsed_tokens
         .iter()
-        .filter_map(|token| token.named.as_ref().map(|(k, v)| (k.as_str(), v.as_str())))
+        .filter_map(|token| {
+            token
+                .named
+                .as_ref()
+                .map(|(k, v)| (k.as_str(), (v.as_str(), VarSource::ArgumentToken)))
+        })
         .collect();
     for (key, value) in named {
-        values.insert(key.as_str(), value.as_str());
+        values.insert(key.as_str(), (value.as_str(), VarSource::Named));
     }
     let blanks = Blanks::scan_segments(segments);
 
@@ -213,6 +489,7 @@ fn expand_segments(
                     &mut text,
                     &mut unresolved,
                     &mut reported,
+                    trace.as_deref_mut(),
                 );
             }
         }
@@ -226,11 +503,12 @@ fn expand_template_slice(
     prompt: &str,
     arguments: &str,
     parsed_tokens: &[ParsedToken],
-    values: &HashMap<&str, &str>,
+    values: &HashMap<&str, (&str, VarSource)>,
     blanks: &Blanks,
     text: &mut String,
     unresolved: &mut Vec<Placeholder>,
     reported: &mut HashSet<String>,
+    mut trace: Option<&mut TraceRecorder>,
 ) {
     let mut rest = prompt;
     while let Some(index) = rest.find(['\\', '$', '{']) {
@@ -254,38 +532,54 @@ fn expand_template_slice(
 
         if let Some(after) = strip_arguments_var(rest) {
             text.push_str(arguments);
+            if let Some(rec) = trace.as_deref_mut() {
+                rec.record_positional("$ARGUMENTS", arguments);
+            }
             rest = after;
         } else if let Some(position) = positional_index(rest) {
-            text.push_str(
-                parsed_tokens
-                    .get(position - 1)
-                    .map(|token| token.raw.as_str())
-                    .unwrap_or_default(),
-            );
+            let value = parsed_tokens
+                .get(position - 1)
+                .map(|token| token.raw.as_str())
+                .unwrap_or_default();
+            text.push_str(value);
+            if let Some(rec) = trace.as_deref_mut() {
+                rec.record_positional(&format!("${position}"), value);
+            }
             rest = &rest[2..];
         } else if let Some((inner, after)) = braces(rest) {
             let whole = &rest[..rest.len() - after.len()];
             if inner == "args" {
                 text.push_str(arguments);
+                if let Some(rec) = trace.as_deref_mut() {
+                    rec.record_positional("{{args}}", arguments);
+                }
             } else if let Some(blank) = parse(inner)
                 .and_then(|parsed| blanks.get(&parsed.name))
                 .or_else(|| blanks.get(inner))
             {
-                match values
-                    .get(blank.name.as_str())
-                    .copied()
-                    .or(blank.default.as_deref())
-                {
-                    Some(value) => text.push_str(value),
-                    None => {
-                        text.push_str(whole);
-                        if reported.insert(blank.name.clone()) {
-                            unresolved.push(blank.clone());
-                        }
+                if let Some(&(value, source)) = values.get(blank.name.as_str()) {
+                    text.push_str(value);
+                    if let Some(rec) = trace.as_deref_mut() {
+                        rec.record_named(&blank.name, value, source);
+                    }
+                } else if let Some(default_value) = blank.default.as_deref() {
+                    text.push_str(default_value);
+                    if let Some(rec) = trace.as_deref_mut() {
+                        rec.record_named(&blank.name, default_value, VarSource::Default);
+                    }
+                } else {
+                    text.push_str(whole);
+                    if reported.insert(blank.name.clone()) {
+                        unresolved.push(blank.clone());
                     }
                 }
-            } else if let Some(value) = values.get(inner).filter(|_| is_valid_param_name(inner)) {
+            } else if let Some(&(value, source)) =
+                values.get(inner).filter(|_| is_valid_param_name(inner))
+            {
                 text.push_str(value);
+                if let Some(rec) = trace.as_deref_mut() {
+                    rec.record_named(inner, value, source);
+                }
             } else {
                 // Not ours (for example `{{#each}}` or `{{color: "red"}}`): keep it and scan inside.
                 text.push_str("{{");
@@ -306,6 +600,7 @@ fn resolve_include_segments<F>(
     prompt: &str,
     max_depth: usize,
     loader: &mut F,
+    include_chain: Option<&mut Vec<IncludeTraceStep>>,
 ) -> Result<Vec<ResolvedSegment>, IncludeError>
 where
     F: FnMut(&str) -> Result<String, String>,
@@ -324,6 +619,7 @@ where
         &mut segments,
         &mut total_bytes,
         loader,
+        include_chain,
     )?;
     Ok(segments)
 }
@@ -353,6 +649,7 @@ fn push_segment(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn resolve_include_recursive<F>(
     prompt: &str,
     depth: usize,
@@ -361,6 +658,7 @@ fn resolve_include_recursive<F>(
     segments: &mut Vec<ResolvedSegment>,
     total_bytes: &mut usize,
     loader: &mut F,
+    mut include_chain: Option<&mut Vec<IncludeTraceStep>>,
 ) -> Result<(), IncludeError>
 where
     F: FnMut(&str) -> Result<String, String>,
@@ -393,6 +691,7 @@ where
                         segments,
                         total_bytes,
                         loader,
+                        include_chain.as_deref_mut(),
                     )?;
                     rest = after;
                     continue;
@@ -420,6 +719,7 @@ where
                     segments,
                     total_bytes,
                     loader,
+                    include_chain.as_deref_mut(),
                 )?;
                 rest = after;
                 continue;
@@ -443,6 +743,7 @@ fn resolve_single_include<F>(
     segments: &mut Vec<ResolvedSegment>,
     total_bytes: &mut usize,
     loader: &mut F,
+    mut include_chain: Option<&mut Vec<IncludeTraceStep>>,
 ) -> Result<(), IncludeError>
 where
     F: FnMut(&str) -> Result<String, String>,
@@ -477,6 +778,18 @@ where
         name: target.to_string(),
         message,
     })?;
+    if let Some(chain) = include_chain.as_deref_mut() {
+        let from = stack
+            .last()
+            .cloned()
+            .unwrap_or_else(|| "<root>".to_string());
+        chain.push(IncludeTraceStep {
+            from,
+            target: target.to_string(),
+            depth: depth + 1,
+            bytes: child.len(),
+        });
+    }
     stack.push(target.to_string());
     let result = resolve_include_recursive(
         &child,
@@ -486,6 +799,7 @@ where
         segments,
         total_bytes,
         loader,
+        include_chain,
     );
     stack.pop();
     result
@@ -1535,5 +1849,117 @@ mod tests {
         let invalid = resolve_includes(Some("root"), "{{> ../secret}}", MAX_INCLUDE_DEPTH, loader)
             .unwrap_err();
         assert!(matches!(invalid, IncludeError::InvalidName { .. }));
+    }
+
+    #[test]
+    fn traces_include_chain_resolved_vars_defaults_and_output_stats() {
+        let prompts: HashMap<&str, &str> = HashMap::from([
+            (
+                "leaf",
+                "Leaf env={{env|staging}} and focus={{FOCUS=security}}.",
+            ),
+            ("mid", "Mid $1 -> {{> leaf}}"),
+        ]);
+        let root = "Root {{FILE}} ($ARGUMENTS) {{env|staging}} {{NOTES?}}\n{{> mid}}";
+        let named = HashMap::from([("FILE".to_string(), "src/auth.rs".to_string())]);
+
+        let trace = expand_with_includes_traced(
+            "root",
+            root,
+            "first-arg FOCUS=perf",
+            &named,
+            MAX_INCLUDE_DEPTH,
+            |dep| {
+                prompts
+                    .get(dep)
+                    .map(|body| (*body).to_string())
+                    .ok_or_else(|| format!("prompt '{dep}' was not found"))
+            },
+        )
+        .unwrap();
+
+        let plain = expand_with_includes(
+            Some("root"),
+            root,
+            "first-arg FOCUS=perf",
+            &named,
+            MAX_INCLUDE_DEPTH,
+            |dep| {
+                prompts
+                    .get(dep)
+                    .map(|body| (*body).to_string())
+                    .ok_or_else(|| format!("prompt '{dep}' was not found"))
+            },
+        )
+        .unwrap();
+        assert_eq!(trace.rendered, plain.text);
+        assert_eq!(trace.unresolved, plain.unresolved);
+
+        assert_eq!(trace.include_chain.len(), 2);
+        assert_eq!(trace.include_chain[0].from, "root");
+        assert_eq!(trace.include_chain[0].target, "mid");
+        assert_eq!(trace.include_chain[0].depth, 1);
+        assert_eq!(trace.include_chain[1].from, "mid");
+        assert_eq!(trace.include_chain[1].target, "leaf");
+        assert_eq!(trace.include_chain[1].depth, 2);
+
+        assert_eq!(
+            trace.resolved_named,
+            vec![
+                ResolvedVar {
+                    name: "FILE".into(),
+                    value: "src/auth.rs".into(),
+                    source: VarSource::Named,
+                    occurrences: 1,
+                },
+                ResolvedVar {
+                    name: "env".into(),
+                    value: "staging".into(),
+                    source: VarSource::Default,
+                    occurrences: 2,
+                },
+                ResolvedVar {
+                    name: "FOCUS".into(),
+                    value: "perf".into(),
+                    source: VarSource::ArgumentToken,
+                    occurrences: 1,
+                },
+            ]
+        );
+        assert_eq!(
+            trace.defaults_used,
+            vec![DefaultUsed {
+                name: "env".into(),
+                value: "staging".into(),
+                occurrences: 2,
+            }]
+        );
+        assert_eq!(
+            trace.resolved_positional,
+            vec![
+                ResolvedPositional {
+                    token: "$ARGUMENTS".into(),
+                    value: "first-arg FOCUS=perf".into(),
+                    occurrences: 1,
+                },
+                ResolvedPositional {
+                    token: "$1".into(),
+                    value: "first-arg".into(),
+                    occurrences: 1,
+                },
+            ]
+        );
+        assert_eq!(trace.stats.bytes, trace.rendered.len());
+        assert_eq!(trace.stats.chars, trace.rendered.chars().count());
+        assert_eq!(trace.stats.lines, 2);
+        assert_eq!(trace.stats.include_count, 2);
+        assert_eq!(trace.stats.max_include_depth, 2);
+
+        let human = format_render_trace_human(&trace);
+        assert!(human.contains("Render trace: root"));
+        assert!(human.contains("[depth 1] root -> mid"));
+        assert!(human.contains("[depth 2] mid -> leaf"));
+        assert!(human.contains("Defaults used (1):"));
+        assert!(human.contains("Unresolved blanks: NOTES (optional)"));
     }
 }

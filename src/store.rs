@@ -1,5 +1,5 @@
 use crate::diff::{self, DiffStats};
-use crate::template::{self, Expansion};
+use crate::template::{self, Expansion, RenderTrace};
 use serde::Serialize;
 use std::collections::HashMap;
 use std::env;
@@ -268,6 +268,26 @@ impl PromptStore {
         let doc = self.get_document(name)?;
         template::expand_with_includes(
             Some(name),
+            &doc.body,
+            arguments,
+            named,
+            template::MAX_INCLUDE_DEPTH,
+            |dep| self.get_document(dep).map(|included| included.body),
+        )
+        .map_err(|error| error.to_string())
+    }
+
+    /// Loads `name`, resolves includes, expands placeholders, and returns a deterministic
+    /// [`RenderTrace`] detailing the include chain, resolved variables, defaults, and stats.
+    pub fn render_traced(
+        &self,
+        name: &str,
+        arguments: &str,
+        named: &HashMap<String, String>,
+    ) -> Result<RenderTrace, String> {
+        let doc = self.get_document(name)?;
+        template::expand_with_includes_traced(
+            name,
             &doc.body,
             arguments,
             named,
@@ -2452,5 +2472,47 @@ mod tests {
         assert!(store.rename("real", "moved-ok", false).is_err());
         assert_eq!(store.get("real").unwrap(), "Real content.");
         assert!(!store.exists("moved-ok").unwrap());
+    }
+
+    #[test]
+    fn render_traced_matches_expand_prompt_and_strips_included_frontmatter() {
+        let test = TestStore::new();
+        let store = &test.store;
+        store
+            .set_with_metadata(
+                "part",
+                "Focus on {{FOCUS=security}} with {{env|staging}}.",
+                &PromptMetadata {
+                    tags: vec!["shared".into()],
+                    description: Some("Shared rules".into()),
+                },
+                None,
+            )
+            .unwrap();
+        store
+            .set("main-prompt", "Target $1 ({{FILE}}).\n{{> part}}")
+            .unwrap();
+
+        let named = HashMap::from([("FILE".to_string(), "src/lib.rs".to_string())]);
+        let trace = store
+            .render_traced("main-prompt", "alpha env=prod", &named)
+            .unwrap();
+        let expanded = store
+            .expand_prompt("main-prompt", "alpha env=prod", &named)
+            .unwrap();
+
+        assert_eq!(trace.rendered, expanded.text);
+        assert_eq!(
+            trace.rendered,
+            "Target alpha (src/lib.rs).\nFocus on security with prod."
+        );
+        assert_eq!(trace.include_chain.len(), 1);
+        assert_eq!(trace.include_chain[0].from, "main-prompt");
+        assert_eq!(trace.include_chain[0].target, "part");
+        assert_eq!(trace.defaults_used.len(), 1);
+        assert_eq!(trace.defaults_used[0].name, "FOCUS");
+        assert_eq!(trace.defaults_used[0].value, "security");
+        assert_eq!(trace.stats.lines, 2);
+        assert_eq!(trace.stats.chars, trace.rendered.chars().count());
     }
 }

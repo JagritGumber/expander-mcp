@@ -152,6 +152,23 @@ const COMMANDS: &[CommandSpec] = &[
         flags: &[],
     },
     CommandSpec {
+        name: "render",
+        aliases: &[],
+        description: "Render a prompt with optional trace and JSON output",
+        completes_prompt_names: true,
+        positional_choices: &[],
+        flags: &[
+            FlagSpec {
+                long: "--trace",
+                short: None,
+                takes_value: false,
+                description: "Explain include chain, resolved variables, defaults, and stats",
+                choices: &[],
+            },
+            FLAG_JSON,
+        ],
+    },
+    CommandSpec {
         name: "show",
         aliases: &[],
         description: "Print a prompt template, tags, includes, and blanks",

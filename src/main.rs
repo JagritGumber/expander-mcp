@@ -47,6 +47,7 @@ fn run() -> Result<(), String> {
         "setup" => setup::run(&rest),
         "set" => cli_set(&rest),
         "get" | "expand" => cli_get(&rest),
+        "render" => cli_render(&rest),
         "show" => cli_show(&rest),
         "inspect" => cli_inspect(&rest),
         "lint" => cli_lint(&rest),
@@ -150,12 +151,7 @@ fn cli_set(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
-fn cli_get(args: &[String]) -> Result<(), String> {
-    let Some(name) = args.first() else {
-        return Err("usage: expander-mcp get <name> [arguments...]".into());
-    };
-    let store = PromptStore::from_environment()?;
-    let extra = args.get(1..).unwrap_or_default();
+fn extract_shell_named_args(extra: &[String]) -> (String, HashMap<String, String>) {
     let arguments = extra.join(" ");
     // Preserve shell-quoted `KEY=value with spaces` arguments that the shell
     // already unquoted into a single argv element.
@@ -171,6 +167,16 @@ fn cli_get(args: &[String]) -> Result<(), String> {
             }
         }
     }
+    (arguments, named)
+}
+
+fn cli_get(args: &[String]) -> Result<(), String> {
+    let Some(name) = args.first() else {
+        return Err("usage: expander-mcp get <name> [arguments...]".into());
+    };
+    let store = PromptStore::from_environment()?;
+    let extra = args.get(1..).unwrap_or_default();
+    let (arguments, named) = extract_shell_named_args(extra);
     let expansion = store.expand_prompt(name, &arguments, &named)?;
     print!("{}", expansion.text);
     if !expansion.text.ends_with('\n') {
@@ -190,6 +196,91 @@ fn cli_get(args: &[String]) -> Result<(), String> {
             })
             .collect();
         eprintln!("unfilled: {} (pass NAME=value to fill)", blanks.join(", "));
+    }
+    Ok(())
+}
+
+fn cli_render(args: &[String]) -> Result<(), String> {
+    let mut name: Option<String> = None;
+    let mut trace_mode = false;
+    let mut as_json = false;
+    let mut extra: Vec<String> = Vec::new();
+    let mut passthrough = false;
+
+    for arg in args {
+        if passthrough {
+            extra.push(arg.clone());
+            continue;
+        }
+        match arg.as_str() {
+            "--" => passthrough = true,
+            "--trace" => trace_mode = true,
+            "--json" => as_json = true,
+            value if value.starts_with('-') => {
+                return Err(format!("unknown argument '{value}' for render"));
+            }
+            _ => {
+                if name.is_none() {
+                    name = Some(arg.clone());
+                } else {
+                    extra.push(arg.clone());
+                }
+            }
+        }
+    }
+
+    let Some(name) = name else {
+        return Err(
+            "usage: expander-mcp render <name> [--trace] [--json] [--] [arguments...]".into(),
+        );
+    };
+
+    let store = PromptStore::from_environment()?;
+    let (arguments, named) = extract_shell_named_args(&extra);
+    let trace = store.render_traced(&name, &arguments, &named)?;
+
+    if trace_mode {
+        if as_json {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&trace)
+                    .map_err(|error| format!("could not encode render trace: {error}"))?
+            );
+        } else {
+            print!("{}", template::format_render_trace_human(&trace));
+        }
+    } else if as_json {
+        let payload = json!({
+            "name": trace.name,
+            "rendered": trace.rendered,
+            "unresolved": trace.unresolved,
+            "stats": trace.stats,
+        });
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&payload)
+                .map_err(|error| format!("could not encode render output: {error}"))?
+        );
+    } else {
+        print!("{}", trace.rendered);
+        if !trace.rendered.ends_with('\n') {
+            println!();
+        }
+        if !trace.unresolved.is_empty() {
+            let blanks: Vec<String> = trace
+                .unresolved
+                .iter()
+                .map(|blank| {
+                    let kind = if blank.required {
+                        "required"
+                    } else {
+                        "optional"
+                    };
+                    format!("{} ({kind})", blank.name)
+                })
+                .collect();
+            eprintln!("unfilled: {} (pass NAME=value to fill)", blanks.join(", "));
+        }
     }
     Ok(())
 }
@@ -968,6 +1059,7 @@ fn print_help() {
            expander-mcp setup [options]       Detect, configure, and verify agent clients\n\
            expander-mcp set <name> <prompt>   Save or replace a prompt\n\
            expander-mcp get <name> [args]     Print an expanded prompt\n\
+           expander-mcp render <name> [opts]  Render a prompt with optional --trace explain mode\n\
            expander-mcp show <name>           Print a prompt's template, tags, and blanks\n\
            expander-mcp inspect <name>        Inspect template variables, includes, and history\n\
            expander-mcp lint [name] [opts]    Lint prompts for include, placeholder, and tag issues\n\
