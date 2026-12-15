@@ -59,7 +59,7 @@ Expander is also a standard Agent Skill, so [skills.sh](https://skills.sh) can i
 npx skills add JagritGumber/expander-mcp --skill xp --global
 ```
 
-This interactively detects and selects installed harnesses. MCP and Agent Skills solve different layers: the skill teaches the agent what `xp` means, while the MCP registration provides the eight local tools.
+This interactively detects and selects installed harnesses. MCP and Agent Skills solve different layers: the skill teaches the agent what `xp` means, while the MCP registration provides the eleven local tools.
 
 ## Use
 
@@ -87,10 +87,23 @@ Saved prompts can mix positional and named placeholders in a single pass:
 - `{{NAME}}`: a required UPPER_SNAKE_CASE blank, filled by a `NAME=value` argument
 - `{{NAME?}}`: an optional UPPER_SNAKE_CASE blank
 - `{{NAME=default}}`: an UPPER_SNAKE_CASE blank with a default, optionally followed by `: hint`
+- `{{> prompt_name}}`: includes another saved prompt's body (with its frontmatter stripped) before placeholder expansion
 
 Add `: hint` to UPPER_SNAKE_CASE blanks to explain what belongs there (for `=` defaults, defaults are literal text and cannot contain `:`). Wrap `name=value` values containing spaces in quotes (for example `FILE="src/my file.rs"` or `focus='error handling'`).
 
-Escape any template token with a leading backslash to emit it literally: `\{{name|default}}`, `\{{FILE}}`, `\{{args}}`, `\$1`, and `\$ARGUMENTS` are not expanded or treated as placeholders. An even run of backslashes (such as `\\{{env|staging}}` or `\\$1`) emits literal backslashes and still expands the token; backslashes not before a template token stay untouched. Other double-brace text, such as `{{ title }}`, `{{color: "red"}}`, or an unsupplied lowercase `{{name}}` without a pipe default, stays untouched so code and template examples remain safe.
+Escape any template token with a leading backslash to emit it literally: `\{{name|default}}`, `\{{FILE}}`, `\{{args}}`, `\{{> prompt_name}}`, `\$1`, and `\$ARGUMENTS` are not expanded or treated as placeholders. An even run of backslashes (such as `\\{{env|staging}}`, `\\{{> shared}}`, or `\\$1`) emits literal backslashes and still expands the token; backslashes not before a template token stay untouched. Other double-brace text, such as `{{ title }}`, `{{color: "red"}}`, or an unsupplied lowercase `{{name}}` without a pipe default, stays untouched so code and template examples remain safe.
+
+### Prompt composition (includes)
+
+Compose reusable fragments by embedding `{{> prompt_name}}` inside any saved prompt:
+
+```sh
+expander-mcp set shared-rules "Cite exact files and lines for {{FOCUS=security}}."
+expander-mcp set review "Review {{FILE}}.\n{{> shared-rules}}"
+expander-mcp get review FILE=src/auth.rs
+```
+
+Includes are resolved recursively with frontmatter stripped before variable expansion, so placeholders and defaults work across composed prompts while user-supplied argument values are never re-expanded as includes. Repeated and diamond includes are supported, cycles fail deterministically with the full cycle chain, and recursion is bounded to 8 nested levels (1 MiB expanded size cap).
 
 ```text
 /xp set focused-review Review {{FILE: the file or diff to review}} for {{focus|security}} at {{env|staging}}. {{NOTES?}}
@@ -125,11 +138,15 @@ expander-mcp set review-prompt --tag rust --tag security "Review this change car
 expander-mcp list
 expander-mcp get review-prompt
 expander-mcp show review-prompt
-expander-mcp history review-prompt
-expander-mcp diff review-prompt
-expander-mcp restore review-prompt
+expander-mcp inspect review-prompt --json
+expander-mcp rename review-prompt rust-review
+expander-mcp copy rust-review rust-review-template
+expander-mcp history rust-review
+expander-mcp diff rust-review
+expander-mcp restore rust-review
 expander-mcp doctor
-expander-mcp delete review-prompt
+expander-mcp completions bash
+expander-mcp delete rust-review-template
 expander-mcp path
 ```
 
@@ -139,6 +156,30 @@ Filter by prefix, tags (repeatable with AND matching), or substring query and pa
 expander-mcp list --tag rust --tag security --json
 expander-mcp list --prefix code- --query security --limit 20 --json
 expander-mcp list --prefix code- --limit 20 --cursor after:code-20 --json
+```
+
+Inspect template structure (positional argument count, named variables, defaults, tags, direct and missing includes, backup history count, and template warnings):
+
+```sh
+expander-mcp inspect review-prompt
+expander-mcp inspect review-prompt --json
+```
+
+Rename or copy prompts atomically with collision and symlink guards (pass `--force` to replace an existing destination after backing it up; `rename` also migrates backup history):
+
+```sh
+expander-mcp rename old-name new-name
+expander-mcp rename old-name existing-name --force --json
+expander-mcp copy base-prompt cloned-prompt
+expander-mcp copy base-prompt existing-name --force --json
+```
+
+Generate deterministic shell completions for Bash, Zsh, or Fish:
+
+```sh
+expander-mcp completions bash > ~/.local/share/bash-completion/completions/expander-mcp
+expander-mcp completions zsh > ~/.zfunc/_expander-mcp
+expander-mcp completions fish > ~/.config/fish/completions/expander-mcp.fish
 ```
 
 Inspect backup revisions, diff current text against any saved revision (or between two revisions), and restore with optimistic locking:
@@ -180,9 +221,12 @@ Prompts live in `$XDG_DATA_HOME/expander-mcp/prompts` or `~/.local/share/expande
 ## MCP tools
 
 - `set_prompt(name, prompt, tags?, description?, expected_version?)`: saves a prompt with optional frontmatter metadata; fails if `expected_version` no longer matches
-- `expand_prompt(name, arguments?)`: strips frontmatter, expands placeholders, and returns `prompt` plus any `unresolved` blanks
-- `get_prompt(name)`: returns the template body, `tags`, optional `description`, `placeholders`, `positional` forms, `version`, and any template `warnings`
+- `expand_prompt(name, arguments?)`: resolves `{{> prompt_name}}` includes, strips frontmatter, expands placeholders in a single pass, and returns `prompt` plus any `unresolved` blanks
+- `get_prompt(name)`: returns the template body, `tags`, optional `description`, `includes` (when present), `placeholders`, `positional` forms, `version`, and any template `warnings`
+- `prompt_inspect(name)`: inspects a prompt and returns `positional_arg_count`, `uses_all_arguments`, `positional`, `named_variables`, `defaults`, `tags`, `includes`, `missing_includes`, optional `include_error`, `backup_history_count`, and `warnings`
 - `list_prompts(prefix?, query?, tag?, tags?, cursor?, limit?)`: returns filtered, sorted `prompts` (with `tags` when present), `total`, and `nextCursor` when more pages exist
+- `rename_prompt(from, to, overwrite?)`: atomically renames a prompt and migrates its backup history, refusing collisions unless `overwrite` is true
+- `copy_prompt(from, to, overwrite?)`: atomically copies a prompt with its frontmatter metadata, refusing collisions unless `overwrite` is true
 - `prompt_history(name, limit?)`: returns `current_version` and backup `revisions` ordered newest first
 - `prompt_diff(name, revision?, against?, context?)`: compares a saved backup revision against the current prompt (or another revision), returning a unified diff and line change stats
 - `prompt_restore(name, revision?, expected_version?)`: restores the latest backup or a specific revision ID or version hash, failing if `expected_version` no longer matches
