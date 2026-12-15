@@ -4,13 +4,22 @@ use std::collections::{HashMap, HashSet};
 /// Longest `{{...}}` the scanner looks across, which keeps scanning linear in the prompt size.
 const MAX_BRACES: usize = 256;
 
-/// A named blank in a saved prompt.
+/// Maximum byte length of a named template parameter identifier.
+pub const MAX_PARAM_NAME_LEN: usize = 64;
+
+/// A named blank or parameter in a saved prompt.
 ///
-/// Blank names are UPPER_SNAKE_CASE. `{{NAME}}` is required, `{{NAME?}}` is optional,
-/// `{{NAME=value}}` gives `NAME` a default everywhere it is used, and any form may end with
-/// `: hint`. Defaults are literal text and cannot contain `:`. Other double-brace text, such
-/// as `{{ title }}`, `{{color: "red"}}` or a lowercase `{{name}}`, is left exactly as written
-/// unless a matching `name=value` argument is passed, as in earlier versions.
+/// Supported forms:
+/// - `{{NAME}}` (UPPER_SNAKE_CASE): required blank
+/// - `{{NAME?}}` (UPPER_SNAKE_CASE): optional blank
+/// - `{{NAME=value}}` (UPPER_SNAKE_CASE): default value, optionally followed by `: hint`
+/// - `{{name|default}}` (any valid ASCII identifier): named parameter with pipe default
+/// - `{{name}}` (lowercase/mixed identifier): substituted when `name=value` is supplied or
+///   when another `{{name|default}}` in the same prompt declares its default
+///
+/// Backslash escaping prevents expansion: `\{{...}}`, `\$1`..`\$9`, and `\$ARGUMENTS`
+/// render literally, while even runs of backslashes (`\\{{NAME}}`, `\\$1`) emit literal
+/// backslashes and still expand the following token.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Placeholder {
     pub name: String,
@@ -19,6 +28,13 @@ pub struct Placeholder {
     pub default: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub hint: Option<String>,
+}
+
+/// A validation finding reported by [`validate_template`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct TemplateIssue {
+    pub token: String,
+    pub message: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -50,9 +66,24 @@ pub fn expand_with(prompt: &str, arguments: &str, named: &HashMap<String, String
     let mut unresolved = Vec::new();
     let mut reported = HashSet::new();
     let mut rest = prompt;
-    while let Some(index) = rest.find(['$', '{']) {
+    while let Some(index) = rest.find(['\\', '$', '{']) {
         text.push_str(&rest[..index]);
         rest = &rest[index..];
+
+        if rest.starts_with('\\') {
+            if let Some((slashes, literal, after)) = scan_escape_run(rest) {
+                for _ in 0..slashes {
+                    text.push('\\');
+                }
+                text.push_str(literal);
+                rest = after;
+            } else {
+                let slash_count = rest.bytes().take_while(|&b| b == b'\\').count();
+                text.push_str(&rest[..slash_count]);
+                rest = &rest[slash_count..];
+            }
+            continue;
+        }
 
         if let Some(after) = strip_arguments_var(rest) {
             text.push_str(arguments);
@@ -69,7 +100,10 @@ pub fn expand_with(prompt: &str, arguments: &str, named: &HashMap<String, String
             let whole = &rest[..rest.len() - after.len()];
             if inner == "args" {
                 text.push_str(arguments);
-            } else if let Some(blank) = parse(inner).and_then(|parsed| blanks.get(&parsed.name)) {
+            } else if let Some(blank) = parse(inner)
+                .and_then(|parsed| blanks.get(&parsed.name))
+                .or_else(|| blanks.get(inner))
+            {
                 match values
                     .get(blank.name.as_str())
                     .copied()
@@ -83,7 +117,7 @@ pub fn expand_with(prompt: &str, arguments: &str, named: &HashMap<String, String
                         }
                     }
                 }
-            } else if let Some(value) = values.get(inner).filter(|_| is_key(inner)) {
+            } else if let Some(value) = values.get(inner).filter(|_| is_valid_param_name(inner)) {
                 text.push_str(value);
             } else {
                 // Not ours (for example `{{#each}}` or `{{color: "red"}}`): keep it and scan inside.
@@ -108,12 +142,22 @@ pub fn placeholders(prompt: &str) -> Vec<Placeholder> {
 }
 
 /// The positional forms `prompt` uses, such as `$1` or `$ARGUMENTS`, in first-appearance order.
-/// Text inside a blank, such as a default of `$1`, is literal and not counted.
+/// Text inside a blank, such as a default of `$1`, and escaped tokens such as `\$1` are literal
+/// and not counted.
 pub fn positional(prompt: &str) -> Vec<String> {
     let mut found: Vec<String> = Vec::new();
     let mut rest = prompt;
-    while let Some(index) = rest.find(['$', '{']) {
+    while let Some(index) = rest.find(['\\', '$', '{']) {
         rest = &rest[index..];
+        if rest.starts_with('\\') {
+            if let Some((_, _, after)) = scan_escape_run(rest) {
+                rest = after;
+            } else {
+                let slash_count = rest.bytes().take_while(|&b| b == b'\\').count();
+                rest = &rest[slash_count..];
+            }
+            continue;
+        }
         let (form, skip) = if strip_arguments_var(rest).is_some() {
             (Some("$ARGUMENTS".to_string()), "$ARGUMENTS".len())
         } else if let Some(position) = positional_index(rest) {
@@ -134,6 +178,81 @@ pub fn positional(prompt: &str) -> Vec<String> {
     found
 }
 
+/// Validates template syntax for reserved parameter misuse, malformed pipe-default expressions,
+/// and conflicting defaults for the same parameter name. Returns an empty list for valid prompts.
+pub fn validate_template(prompt: &str) -> Vec<TemplateIssue> {
+    let mut issues = Vec::new();
+    let mut defaults: HashMap<String, String> = HashMap::new();
+    let mut rest = prompt;
+
+    while let Some(index) = rest.find(['\\', '{']) {
+        rest = &rest[index..];
+        if rest.starts_with('\\') {
+            if let Some((_, _, after)) = scan_escape_run(rest) {
+                rest = after;
+            } else {
+                let slash_count = rest.bytes().take_while(|&b| b == b'\\').count();
+                rest = &rest[slash_count..];
+            }
+            continue;
+        }
+        match braces(rest) {
+            Some((inner, after)) => {
+                let token = &rest[..rest.len() - after.len()];
+                if let Some(blank) = parse(inner) {
+                    if let Some(default) = blank.default {
+                        match defaults.get(&blank.name) {
+                            Some(previous) if previous != &default => {
+                                issues.push(TemplateIssue {
+                                    token: token.to_string(),
+                                    message: format!(
+                                        "parameter '{}' has conflicting defaults ('{previous}' vs '{default}')",
+                                        blank.name
+                                    ),
+                                });
+                            }
+                            None => {
+                                defaults.insert(blank.name, default);
+                            }
+                            _ => {}
+                        }
+                    }
+                    rest = after;
+                } else if let Some((raw_name, _)) = inner.split_once('|') {
+                    // Only flag pipe expressions that do not look like JSX/template blocks.
+                    if !raw_name.contains(':') && !raw_name.contains('=') {
+                        let message = if raw_name.trim() == "args" {
+                            "parameter name 'args' is reserved for full argument expansion"
+                                .to_string()
+                        } else {
+                            format!(
+                                "invalid named parameter '{raw_name}' (must start with an ASCII letter and contain only letters, digits, or '_', max {MAX_PARAM_NAME_LEN} chars)"
+                            )
+                        };
+                        issues.push(TemplateIssue {
+                            token: token.to_string(),
+                            message,
+                        });
+                    }
+                    rest = after;
+                } else if is_reserved_args_modifier(inner) {
+                    issues.push(TemplateIssue {
+                        token: token.to_string(),
+                        message: "parameter name 'args' is reserved for full argument expansion"
+                            .to_string(),
+                    });
+                    rest = after;
+                } else {
+                    rest = &rest[2..];
+                }
+            }
+            None => rest = &rest[1..],
+        }
+    }
+
+    issues
+}
+
 /// Blanks merged by name: the first default and hint win, and a name is required when some
 /// use of it is required and no use gives it a default.
 struct Blanks {
@@ -148,8 +267,17 @@ impl Blanks {
             index: HashMap::new(),
         };
         let mut rest = prompt;
-        while let Some(index) = rest.find("{{") {
+        while let Some(index) = rest.find(['\\', '{']) {
             rest = &rest[index..];
+            if rest.starts_with('\\') {
+                if let Some((_, _, after)) = scan_escape_run(rest) {
+                    rest = after;
+                } else {
+                    let slash_count = rest.bytes().take_while(|&b| b == b'\\').count();
+                    rest = &rest[slash_count..];
+                }
+                continue;
+            }
             // Step exactly as `expand_with` does, so both agree on what is a blank.
             match braces(rest) {
                 Some((inner, after)) => match parse(inner) {
@@ -183,6 +311,46 @@ impl Blanks {
     fn get(&self, name: &str) -> Option<&Placeholder> {
         self.index.get(name).map(|&position| &self.list[position])
     }
+}
+
+/// Inspects a leading run of backslashes when immediately followed by an expandable token
+/// (`{{`, `$ARGUMENTS`, or `$1`..`$9`).
+///
+/// An odd run escapes the following token prefix; an even run emits half as many literal
+/// backslashes and lets the following token expand normally.
+fn scan_escape_run(rest: &str) -> Option<(usize, &str, &str)> {
+    let slash_count = rest.bytes().take_while(|&b| b == b'\\').count();
+    if slash_count == 0 {
+        return None;
+    }
+    let after_slashes = &rest[slash_count..];
+    let literal_prefix_len = if after_slashes.starts_with("{{") {
+        2
+    } else if strip_arguments_var(after_slashes).is_some()
+        || positional_index(after_slashes).is_some()
+    {
+        1
+    } else {
+        return None;
+    };
+    if slash_count % 2 == 1 {
+        Some((
+            slash_count / 2,
+            &after_slashes[..literal_prefix_len],
+            &after_slashes[literal_prefix_len..],
+        ))
+    } else {
+        Some((slash_count / 2, "", after_slashes))
+    }
+}
+
+fn is_reserved_args_modifier(inner: &str) -> bool {
+    matches!(
+        inner
+            .strip_prefix("args")
+            .and_then(|rest| rest.chars().next()),
+        Some('=' | '?' | ':' | '|')
+    )
 }
 
 fn strip_arguments_var(text: &str) -> Option<&str> {
@@ -236,7 +404,7 @@ fn tokenize_arguments(input: &str) -> Vec<ParsedToken> {
         let plain_end = rest.find(char::is_whitespace).unwrap_or(rest.len());
         let plain_slice = &rest[..plain_end];
         if let Some((key, after_eq)) = plain_slice.split_once('=') {
-            if is_key(key) {
+            if is_valid_param_name(key) {
                 if let Some(quote) = after_eq
                     .chars()
                     .next()
@@ -258,7 +426,7 @@ fn tokenize_arguments(input: &str) -> Vec<ParsedToken> {
         // Case 3: Plain whitespace-delimited token.
         let named = plain_slice
             .split_once('=')
-            .filter(|(key, _)| is_key(key))
+            .filter(|(key, _)| is_valid_param_name(key))
             .map(|(key, value)| (key.to_string(), value.to_string()));
         tokens.push(ParsedToken {
             raw: plain_slice.to_string(),
@@ -313,6 +481,17 @@ fn braces(text: &str) -> Option<(&str, &str)> {
 }
 
 fn parse(inner: &str) -> Option<Placeholder> {
+    if let Some((raw_name, default)) = inner.split_once('|') {
+        if is_valid_param_name(raw_name) {
+            return Some(Placeholder {
+                name: raw_name.to_string(),
+                required: false,
+                default: Some(default.to_string()),
+                hint: None,
+            });
+        }
+    }
+
     let (spec, hint) = match inner.split_once(':') {
         Some((spec, hint)) => (spec, Some(hint.trim()).filter(|hint| !hint.is_empty())),
         None => (inner, None),
@@ -336,6 +515,9 @@ fn parse(inner: &str) -> Option<Placeholder> {
 
 /// UPPER_SNAKE_CASE, which keeps code such as JSX, Jinja, or Vue templates out of reach.
 fn is_blank_name(name: &str) -> bool {
+    if name.len() > MAX_PARAM_NAME_LEN {
+        return false;
+    }
     let mut characters = name.chars();
     characters
         .next()
@@ -345,12 +527,17 @@ fn is_blank_name(name: &str) -> bool {
         })
 }
 
-/// Keys accepted in `key=value` arguments, as in earlier versions.
-fn is_key(key: &str) -> bool {
-    !key.is_empty()
-        && key
-            .chars()
-            .all(|character| character.is_ascii_alphanumeric() || character == '_')
+/// Valid named parameter identifier accepted in `{{name|default}}`, `{{name}}` substitution,
+/// and `name=value` invocation arguments.
+pub fn is_valid_param_name(name: &str) -> bool {
+    if name.is_empty() || name.len() > MAX_PARAM_NAME_LEN || name == "args" {
+        return false;
+    }
+    let mut characters = name.chars();
+    characters
+        .next()
+        .is_some_and(|first| first.is_ascii_alphabetic())
+        && characters.all(|character| character.is_ascii_alphanumeric() || character == '_')
 }
 
 #[cfg(test)]
@@ -591,5 +778,131 @@ mod tests {
             ]
         );
         assert_eq!(expand("{{EMPTY=}}|{{EXPR=a=b}}", "").text, "|a=b");
+    }
+
+    #[test]
+    fn expands_named_pipe_default_parameters_alongside_positional_args() {
+        let prompt = "Deploy {{service}} to {{env|staging}} (target={{env}}) at {{url|http://localhost:8080}} with $1 and {{FOCUS|security}}.";
+        assert_eq!(
+            placeholders(prompt),
+            vec![
+                blank("env", false, Some("staging"), None),
+                blank("url", false, Some("http://localhost:8080"), None),
+                blank("FOCUS", false, Some("security"), None),
+            ]
+        );
+        assert_eq!(positional(prompt), vec!["$1"]);
+
+        let defaults = expand(prompt, "canary service=billing");
+        assert_eq!(
+            defaults.text,
+            "Deploy billing to staging (target=staging) at http://localhost:8080 with canary and security."
+        );
+        assert!(defaults.unresolved.is_empty());
+
+        let overridden = expand(
+            prompt,
+            r#"release service=auth env=production url="https://api.example.com:443" FOCUS='rate limits'"#,
+        );
+        assert_eq!(
+            overridden.text,
+            "Deploy auth to production (target=production) at https://api.example.com:443 with release and rate limits."
+        );
+        assert!(overridden.unresolved.is_empty());
+
+        // Empty defaults and embedded pipe characters stay intact.
+        assert_eq!(
+            expand("A={{opt|}} B={{pat|foo|bar}}", "").text,
+            "A= B=foo|bar"
+        );
+        assert_eq!(expand("A={{opt|}}", "opt=yes").text, "A=yes");
+
+        // Pipe defaults do not re-expand positional forms.
+        assert!(positional("Review {{file|$1}} now.").is_empty());
+        assert_eq!(
+            expand("Review {{file|$1}} now.", "alpha.rs").text,
+            "Review $1 now."
+        );
+
+        // Pipe inside existing UPPER_SNAKE_CASE hint or = default still parses cleanly.
+        assert_eq!(
+            placeholders("{{FILE: choose a | b}} {{EXPR=a|b}}"),
+            vec![
+                blank("FILE", true, None, Some("choose a | b")),
+                blank("EXPR", false, Some("a|b"), None),
+            ]
+        );
+    }
+
+    #[test]
+    fn strict_backslash_escaping_for_braces_and_positional_tokens() {
+        let prompt = r"Literal \{{FILE}} \{{env|staging}} \{{args}} \$1 \$ARGUMENTS; real {{env|staging}} $1; slash \\{{env|staging}} \\$1; keep C:\Users\name \d+ \$100.";
+        assert_eq!(
+            placeholders(prompt),
+            vec![blank("env", false, Some("staging"), None)]
+        );
+        assert_eq!(positional(prompt), vec!["$1"]);
+
+        let expanded = expand(prompt, "alpha env=prod");
+        assert_eq!(
+            expanded.text,
+            r"Literal {{FILE}} {{env|staging}} {{args}} $1 $ARGUMENTS; real prod alpha; slash \prod \alpha; keep C:\Users\name \d+ \$100."
+        );
+        assert!(expanded.unresolved.is_empty());
+
+        // Triple backslash emits one literal backslash and escapes the token.
+        assert_eq!(
+            expand(r"\\\{{env|staging}} \\\$1", "one env=prod").text,
+            r"\{{env|staging}} \$1"
+        );
+        // Quadruple backslash emits two literal backslashes and expands the token.
+        assert_eq!(
+            expand(r"\\\\{{env|staging}} \\\\$1", "one env=prod").text,
+            r"\\prod \\one"
+        );
+    }
+
+    #[test]
+    fn validates_param_names_and_template_syntax_strictly() {
+        assert!(is_valid_param_name("env"));
+        assert!(is_valid_param_name("FILE_1"));
+        assert!(is_valid_param_name("targetEnv"));
+        assert!(is_valid_param_name(&"a".repeat(MAX_PARAM_NAME_LEN)));
+
+        for invalid in [
+            "",
+            "args",
+            "123",
+            "1env",
+            "_leading",
+            "bad-name",
+            "has space",
+            &"a".repeat(MAX_PARAM_NAME_LEN + 1),
+        ] {
+            assert!(
+                !is_valid_param_name(invalid),
+                "expected '{invalid}' to be rejected"
+            );
+        }
+
+        // Valid prompts produce zero issues, including JSX/Handlebars and escaped tokens.
+        assert!(
+            validate_template(
+                r#"Review {{FILE}} for {{focus|security}} and {{focus}}. \{{bad-name|x}} <div style={{color: "red"}}>"#
+            )
+            .is_empty()
+        );
+
+        // Invalid pipe names, reserved args modifiers, and conflicting defaults are caught.
+        let issues = validate_template(
+            "{{args|fallback}} {{args=bad}} {{123|num}} {{bad-name|dash}} {{|empty}} {{env|dev}} {{env|prod}}",
+        );
+        assert_eq!(issues.len(), 6, "issues: {issues:?}");
+        assert!(issues[0].message.contains("reserved"));
+        assert!(issues[1].message.contains("reserved"));
+        assert!(issues[2].message.contains("invalid named parameter"));
+        assert!(issues[3].message.contains("invalid named parameter"));
+        assert!(issues[4].message.contains("invalid named parameter"));
+        assert!(issues[5].message.contains("conflicting defaults"));
     }
 }

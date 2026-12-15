@@ -266,16 +266,18 @@ fn execute_tool(store: &PromptStore, params: &Value) -> Result<(Value, Option<St
         "get_prompt" => {
             let prompt_name = required_string(&arguments, "name")?;
             let prompt = store.get(prompt_name)?;
-            Ok((
-                json!({
-                    "name": prompt_name,
-                    "prompt": prompt,
-                    "placeholders": template::placeholders(&prompt),
-                    "positional": template::positional(&prompt),
-                    "version": store::version(&prompt)
-                }),
-                None,
-            ))
+            let warnings = template::validate_template(&prompt);
+            let mut payload = json!({
+                "name": prompt_name,
+                "prompt": prompt,
+                "placeholders": template::placeholders(&prompt),
+                "positional": template::positional(&prompt),
+                "version": store::version(&prompt)
+            });
+            if !warnings.is_empty() {
+                payload["warnings"] = json!(warnings);
+            }
+            Ok((payload, None))
         }
         "list_prompts" => {
             let prefix = optional_string(&arguments, "prefix")?;

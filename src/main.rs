@@ -106,11 +106,7 @@ fn cli_get(args: &[String]) -> Result<(), String> {
     let mut named = HashMap::new();
     for arg in extra {
         if let Some((key, value)) = arg.split_once('=') {
-            let valid_key = !key.is_empty()
-                && key
-                    .chars()
-                    .all(|ch| ch.is_ascii_alphanumeric() || ch == '_');
-            if valid_key
+            if template::is_valid_param_name(key)
                 && value.chars().any(char::is_whitespace)
                 && !((value.starts_with('"') && value.ends_with('"') && value.len() >= 2)
                     || (value.starts_with('\'') && value.ends_with('\'') && value.len() >= 2))
@@ -156,7 +152,6 @@ fn cli_show(args: &[String]) -> Result<(), String> {
     let positional = template::positional(&prompt);
     if blanks.is_empty() && positional.is_empty() {
         println!("\nNo blanks.");
-        return Ok(());
     }
     if !blanks.is_empty() {
         println!("\nBlanks:");
@@ -188,6 +183,13 @@ fn cli_show(args: &[String]) -> Result<(), String> {
     }
     if !positional.is_empty() {
         println!("\nPositional: {}", positional.join(", "));
+    }
+    let issues = template::validate_template(&prompt);
+    if !issues.is_empty() {
+        println!("\nTemplate warnings:");
+        for issue in issues {
+            println!("  {}: {}", issue.token, issue.message);
+        }
     }
     Ok(())
 }
