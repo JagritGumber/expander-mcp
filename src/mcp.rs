@@ -201,6 +201,25 @@ fn tools() -> Vec<Value> {
                 "name":{"type":"string","description":"Saved prompt name"}
             },"required":["name"],"additionalProperties":false}
         }),
+        json!({
+            "name":"prompt_history",
+            "title":"Prompt history",
+            "description":"List saved backup revisions for a prompt, ordered newest first.",
+            "inputSchema":{"type":"object","properties":{
+                "name":{"type":"string","description":"Saved prompt name"},
+                "limit":{"type":"integer","minimum":1,"description":"Maximum number of backup revisions to return"}
+            },"required":["name"],"additionalProperties":false}
+        }),
+        json!({
+            "name":"prompt_restore",
+            "title":"Restore prompt",
+            "description":"Restore a prompt from its latest backup or a specific revision ID or version hash. Pass expected_version from get_prompt so a newer change is never overwritten.",
+            "inputSchema":{"type":"object","properties":{
+                "name":{"type":"string","description":"Saved prompt name"},
+                "revision":{"type":"string","description":"Optional revision ID or version hash from prompt_history. Defaults to the latest backup."},
+                "expected_version":{"type":"string","description":"Optional version returned by get_prompt. The restore fails if the prompt changed since then."}
+            },"required":["name"],"additionalProperties":false}
+        }),
     ]
 }
 
@@ -270,6 +289,39 @@ fn execute_tool(store: &PromptStore, params: &Value) -> Result<(Value, Option<St
             let prompt_name = required_string(&arguments, "name")?;
             store.delete(prompt_name)?;
             Ok((json!({"name":prompt_name,"deleted":true}), None))
+        }
+        "prompt_history" => {
+            let prompt_name = required_string(&arguments, "name")?;
+            let limit = optional_positive_usize(&arguments, "limit")?;
+            let revisions = store.history(prompt_name, limit)?;
+            let current_version = store
+                .get(prompt_name)
+                .ok()
+                .map(|content| store::version(&content));
+            Ok((
+                json!({
+                    "name": prompt_name,
+                    "current_version": current_version,
+                    "revisions": revisions
+                }),
+                None,
+            ))
+        }
+        "prompt_restore" => {
+            let prompt_name = required_string(&arguments, "name")?;
+            let revision = optional_non_empty_string(&arguments, "revision")?;
+            let expected = optional_non_empty_string(&arguments, "expected_version")?;
+            let outcome = store.restore_checked(prompt_name, revision, expected)?;
+            let mut value = json!({
+                "name": outcome.name,
+                "restored": true,
+                "restored_from": outcome.restored_from,
+                "version": outcome.version,
+            });
+            if let Some(previous) = outcome.previous_version {
+                value["previous_version"] = json!(previous);
+            }
+            Ok((value, None))
         }
         _ => Err(format!("unknown tool '{name}'")),
     }
@@ -427,6 +479,23 @@ fn optional_non_empty_string<'a>(value: &'a Value, key: &str) -> Result<Option<&
         None => Ok(None),
         Some("") => Err(format!("'{key}' must be a non-empty string")),
         Some(text) => Ok(Some(text)),
+    }
+}
+
+fn optional_positive_usize(value: &Value, key: &str) -> Result<Option<usize>, String> {
+    match value.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(field) => {
+            let Some(number) = field.as_u64() else {
+                return Err(format!("'{key}' must be a positive integer"));
+            };
+            if number == 0 {
+                return Err(format!("'{key}' must be at least 1"));
+            }
+            usize::try_from(number)
+                .map(Some)
+                .map_err(|_| format!("'{key}' is too large"))
+        }
     }
 }
 
@@ -821,7 +890,7 @@ mod tests {
         assert_eq!(lines[2]["id"], 2);
         assert_eq!(lines[2]["result"], json!({}));
         assert_eq!(lines[3]["id"], 3);
-        assert_eq!(lines[3]["result"]["tools"].as_array().unwrap().len(), 5);
+        assert_eq!(lines[3]["result"]["tools"].as_array().unwrap().len(), 7);
         assert_eq!(lines[4]["id"], 4);
         assert_eq!(lines[4]["result"]["structuredContent"]["saved"], true);
         assert_eq!(lines[5]["id"], 5);
@@ -835,5 +904,107 @@ mod tests {
         assert_eq!(lines[6]["id"], 6);
         assert_eq!(lines[6]["result"]["structuredContent"]["deleted"], true);
         assert!(store.list().unwrap().is_empty());
+    }
+
+    #[test]
+    fn prompt_history_and_restore_tools_enforce_locking_and_validation() {
+        let store = store();
+        save(&store, "review", "First draft.");
+        save(&store, "review", "Second draft.");
+        save(&store, "review", "Third draft.");
+
+        let history = call(
+            &store,
+            "tools/call",
+            json!({"name":"prompt_history","arguments":{"name":"review"}}),
+        );
+        let content = &history["structuredContent"];
+        assert_eq!(content["current_version"], store::version("Third draft."));
+        let revisions = content["revisions"].as_array().unwrap();
+        assert_eq!(revisions.len(), 2);
+        assert_eq!(revisions[0]["description"], "Second draft.");
+        assert_eq!(revisions[1]["description"], "First draft.");
+
+        let limited = call(
+            &store,
+            "tools/call",
+            json!({"name":"prompt_history","arguments":{"name":"review","limit":1}}),
+        );
+        assert_eq!(
+            limited["structuredContent"]["revisions"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+
+        // Invalid limit values are rejected.
+        for bad_limit in [json!(0), json!(-1), json!("1"), json!(1.5)] {
+            let err = call(
+                &store,
+                "tools/call",
+                json!({"name":"prompt_history","arguments":{"name":"review","limit":bad_limit}}),
+            );
+            assert_eq!(err["isError"], true);
+        }
+
+        // Stale expected_version is rejected without modifying the prompt.
+        let stale = call(
+            &store,
+            "tools/call",
+            json!({
+                "name":"prompt_restore",
+                "arguments":{
+                    "name":"review",
+                    "revision": revisions[1]["revision"],
+                    "expected_version": store::version("First draft.")
+                }
+            }),
+        );
+        assert_eq!(stale["isError"], true);
+        assert_eq!(store.get("review").unwrap(), "Third draft.");
+
+        // Empty or non-string revision is rejected.
+        for bad_rev in [json!(""), json!(123)] {
+            let err = call(
+                &store,
+                "tools/call",
+                json!({"name":"prompt_restore","arguments":{"name":"review","revision":bad_rev}}),
+            );
+            assert_eq!(err["isError"], true);
+        }
+
+        // Restore specific older revision with matching expected_version.
+        let restored = call(
+            &store,
+            "tools/call",
+            json!({
+                "name":"prompt_restore",
+                "arguments":{
+                    "name":"review",
+                    "revision": revisions[1]["revision"],
+                    "expected_version": store::version("Third draft.")
+                }
+            }),
+        );
+        assert_eq!(restored["structuredContent"]["restored"], true);
+        assert_eq!(
+            restored["structuredContent"]["version"],
+            store::version("First draft.")
+        );
+        assert_eq!(
+            restored["structuredContent"]["previous_version"],
+            store::version("Third draft.")
+        );
+        assert_eq!(store.get("review").unwrap(), "First draft.");
+
+        // Restoring without revision restores the latest backup ("Third draft.").
+        let undo = call(
+            &store,
+            "tools/call",
+            json!({"name":"prompt_restore","arguments":{"name":"review"}}),
+        );
+        assert_eq!(undo["structuredContent"]["restored"], true);
+        assert_eq!(store.get("review").unwrap(), "Third draft.");
     }
 }

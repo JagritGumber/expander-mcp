@@ -216,7 +216,7 @@ fn mcp_serve_handles_full_stdio_protocol_session() {
     assert_eq!(responses[2]["id"], 1);
     assert_eq!(responses[2]["result"]["protocolVersion"], "2025-06-18");
     assert_eq!(responses[3]["id"], 2);
-    assert_eq!(responses[3]["result"]["tools"].as_array().unwrap().len(), 5);
+    assert_eq!(responses[3]["result"]["tools"].as_array().unwrap().len(), 7);
     assert_eq!(responses[4]["id"], 3);
     assert_eq!(responses[4]["result"]["structuredContent"]["saved"], true);
     assert_eq!(responses[5]["id"], 4);
@@ -257,5 +257,164 @@ fn mcp_serve_handles_full_stdio_protocol_session() {
     assert_eq!(
         json!(env.run(&["list"], None).stdout),
         json!(Vec::<u8>::new())
+    );
+}
+
+#[test]
+fn cli_history_and_restore_workflow_with_optimistic_locking() {
+    let env = TempDir::new();
+
+    assert!(
+        env.run(&["set", "review", "Draft one."], None)
+            .status
+            .success()
+    );
+    assert!(
+        env.run(&["set", "review", "Draft two."], None)
+            .status
+            .success()
+    );
+    assert!(
+        env.run(&["set", "review", "Draft three."], None)
+            .status
+            .success()
+    );
+
+    let hist_text = env.run(&["history", "review"], None);
+    assert!(hist_text.status.success());
+    let stdout = String::from_utf8(hist_text.stdout).unwrap();
+    let lines: Vec<&str> = stdout.lines().collect();
+    assert_eq!(lines.len(), 2);
+    assert!(lines[0].contains("Draft two."));
+    assert!(lines[1].contains("Draft one."));
+
+    let hist_json = env.run(&["history", "review", "--json"], None);
+    assert!(hist_json.status.success());
+    let parsed: Value = serde_json::from_slice(&hist_json.stdout).unwrap();
+    let current_version = parsed["current_version"].as_str().unwrap().to_string();
+    let oldest_rev = parsed["revisions"][1]["revision"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // Limit works via CLI.
+    let limited_json = env.run(&["history", "review", "--limit", "1", "--json"], None);
+    assert!(limited_json.status.success());
+    let limited: Value = serde_json::from_slice(&limited_json.stdout).unwrap();
+    assert_eq!(limited["revisions"].as_array().unwrap().len(), 1);
+
+    // Wrong expected version fails without changing content.
+    let stale = env.run(
+        &[
+            "restore",
+            "review",
+            "--revision",
+            &oldest_rev,
+            "--expected-version",
+            "0000000000000000",
+        ],
+        None,
+    );
+    assert!(!stale.status.success());
+    assert_eq!(
+        String::from_utf8(env.run(&["get", "review"], None).stdout).unwrap(),
+        "Draft three.\n"
+    );
+
+    // Matching expected version succeeds and restores oldest revision.
+    let restored = env.run(
+        &[
+            "restore",
+            "review",
+            "--revision",
+            &oldest_rev,
+            "--expected-version",
+            &current_version,
+            "--json",
+        ],
+        None,
+    );
+    assert!(restored.status.success());
+    let restored_json: Value = serde_json::from_slice(&restored.stdout).unwrap();
+    assert_eq!(restored_json["restored_from"], oldest_rev);
+    assert_eq!(
+        String::from_utf8(env.run(&["get", "review"], None).stdout).unwrap(),
+        "Draft one.\n"
+    );
+
+    // Default restore picks the latest backup ("Draft three.").
+    assert!(env.run(&["restore", "review"], None).status.success());
+    assert_eq!(
+        String::from_utf8(env.run(&["get", "review"], None).stdout).unwrap(),
+        "Draft three.\n"
+    );
+
+    // Deleted prompt can still be restored from backup history.
+    assert!(env.run(&["delete", "review"], None).status.success());
+    assert!(!env.run(&["get", "review"], None).status.success());
+    assert!(env.run(&["restore", "review"], None).status.success());
+    assert_eq!(
+        String::from_utf8(env.run(&["get", "review"], None).stdout).unwrap(),
+        "Draft three.\n"
+    );
+
+    // Invalid flags fail cleanly.
+    for bad in [
+        &["history"][..],
+        &["history", "review", "--limit", "0"][..],
+        &["history", "review", "--bogus"][..],
+        &["restore"][..],
+        &["restore", "review", "--bogus"][..],
+    ] {
+        assert!(
+            !env.run(bad, None).status.success(),
+            "expected failure for {bad:?}"
+        );
+    }
+}
+
+#[test]
+fn mcp_prompt_history_and_restore_over_stdio() {
+    let env = TempDir::new();
+
+    let session = [
+        r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"set_prompt","arguments":{"name":"audit","prompt":"V1 audit"}}}"#,
+        r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"set_prompt","arguments":{"name":"audit","prompt":"V2 audit"}}}"#,
+        r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"prompt_history","arguments":{"name":"audit"}}}"#,
+        r#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"prompt_restore","arguments":{"name":"audit","expected_version":"deadbeefdeadbeef"}}}"#,
+        r#"{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"prompt_restore","arguments":{"name":"audit"}}}"#,
+        r#"{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"get_prompt","arguments":{"name":"audit"}}}"#,
+    ]
+    .join("\n")
+        + "\n";
+
+    let output = env.run(&["serve"], Some(&session));
+    assert!(output.status.success());
+    let responses: Vec<Value> = String::from_utf8(output.stdout)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+
+    assert_eq!(responses.len(), 6);
+    assert_eq!(
+        responses[2]["result"]["structuredContent"]["revisions"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(
+        responses[2]["result"]["structuredContent"]["revisions"][0]["description"],
+        "V1 audit"
+    );
+    assert_eq!(responses[3]["result"]["isError"], true);
+    assert_eq!(
+        responses[4]["result"]["structuredContent"]["restored"],
+        true
+    );
+    assert_eq!(
+        responses[5]["result"]["structuredContent"]["prompt"],
+        "V1 audit"
     );
 }
