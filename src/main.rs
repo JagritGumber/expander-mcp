@@ -3,6 +3,7 @@ mod setup;
 mod store;
 mod template;
 
+use serde_json::json;
 use std::collections::HashMap;
 use std::env;
 use std::io::{self, Read};
@@ -37,6 +38,8 @@ fn run() -> Result<(), String> {
         "get" | "expand" => cli_get(&rest),
         "show" => cli_show(&rest),
         "list" | "ls" => cli_list(&rest),
+        "history" => cli_history(&rest),
+        "restore" => cli_restore(&rest),
         "delete" | "remove" | "rm" => cli_delete(&rest),
         "path" => {
             if !rest.is_empty() {
@@ -204,6 +207,148 @@ fn cli_delete(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+fn cli_history(args: &[String]) -> Result<(), String> {
+    let Some(name) = args.first().filter(|arg| !arg.starts_with('-')) else {
+        return Err("usage: expander-mcp history <name> [--limit <n>] [--json]".into());
+    };
+
+    let mut limit: Option<usize> = None;
+    let mut as_json = false;
+    let mut index = 1;
+    while index < args.len() {
+        let arg = args[index].as_str();
+        if arg == "--json" {
+            as_json = true;
+            index += 1;
+        } else if arg == "--limit" {
+            let value = args
+                .get(index + 1)
+                .ok_or_else(|| "missing value for --limit".to_string())?;
+            limit = Some(parse_positive_usize("--limit", value)?);
+            index += 2;
+        } else if let Some(value) = arg.strip_prefix("--limit=") {
+            limit = Some(parse_positive_usize("--limit", value)?);
+            index += 1;
+        } else {
+            return Err(format!("unknown argument '{arg}' for history"));
+        }
+    }
+
+    let store = PromptStore::from_environment()?;
+    let revisions = store.history(name, limit)?;
+    let current_version = store.get(name).ok().map(|content| store::version(&content));
+
+    if as_json {
+        let payload = json!({
+            "name": name,
+            "current_version": current_version,
+            "revisions": revisions,
+        });
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&payload)
+                .map_err(|error| format!("could not encode history output: {error}"))?
+        );
+        return Ok(());
+    }
+
+    if revisions.is_empty() {
+        println!("No backup history for '{name}'.");
+        return Ok(());
+    }
+
+    for rev in revisions {
+        if rev.description.is_empty() {
+            println!("{}  {}B", rev.revision, rev.bytes);
+        } else {
+            println!("{}  {}B  {}", rev.revision, rev.bytes, rev.description);
+        }
+    }
+    Ok(())
+}
+
+fn cli_restore(args: &[String]) -> Result<(), String> {
+    let Some(name) = args.first().filter(|arg| !arg.starts_with('-')) else {
+        return Err(
+            "usage: expander-mcp restore <name> [--revision <id>] [--expected-version <ver>] [--json]"
+                .into(),
+        );
+    };
+
+    let mut revision: Option<String> = None;
+    let mut expected_version: Option<String> = None;
+    let mut as_json = false;
+    let mut index = 1;
+    while index < args.len() {
+        let arg = args[index].as_str();
+        if arg == "--json" {
+            as_json = true;
+            index += 1;
+        } else if arg == "--revision" {
+            let value = take_flag_value("--revision", args.get(index + 1))?;
+            revision = Some(value.to_string());
+            index += 2;
+        } else if let Some(value) = arg.strip_prefix("--revision=") {
+            revision = Some(require_non_empty_flag("--revision", value)?.to_string());
+            index += 1;
+        } else if arg == "--expected-version" {
+            let value = take_flag_value("--expected-version", args.get(index + 1))?;
+            expected_version = Some(value.to_string());
+            index += 2;
+        } else if let Some(value) = arg.strip_prefix("--expected-version=") {
+            expected_version =
+                Some(require_non_empty_flag("--expected-version", value)?.to_string());
+            index += 1;
+        } else {
+            return Err(format!("unknown argument '{arg}' for restore"));
+        }
+    }
+
+    let outcome = PromptStore::from_environment()?.restore_checked(
+        name,
+        revision.as_deref(),
+        expected_version.as_deref(),
+    )?;
+
+    if as_json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&outcome)
+                .map_err(|error| format!("could not encode restore output: {error}"))?
+        );
+    } else {
+        println!(
+            "Restored '{}' from {} (version {}).",
+            outcome.name, outcome.restored_from, outcome.version
+        );
+    }
+    Ok(())
+}
+
+fn take_flag_value<'a>(flag: &str, value: Option<&'a String>) -> Result<&'a str, String> {
+    let Some(raw) = value.map(String::as_str) else {
+        return Err(format!("missing value for {flag}"));
+    };
+    require_non_empty_flag(flag, raw)
+}
+
+fn require_non_empty_flag<'a>(flag: &str, value: &'a str) -> Result<&'a str, String> {
+    if value.is_empty() || value.starts_with('-') {
+        return Err(format!("invalid value for {flag}: '{value}'"));
+    }
+    Ok(value)
+}
+
+fn parse_positive_usize(flag: &str, value: &str) -> Result<usize, String> {
+    let parsed = value
+        .parse::<usize>()
+        .map_err(|_| format!("invalid integer for {flag}: '{value}'"))?;
+    if parsed == 0 {
+        return Err(format!("{flag} must be at least 1"));
+    }
+    Ok(parsed)
+}
+
 fn print_help() {
     println!(
         "expander-mcp {version}\n\
@@ -214,6 +359,8 @@ fn print_help() {
            expander-mcp get <name> [args]     Print an expanded prompt\n\
            expander-mcp show <name>           Print a prompt's template and its blanks\n\
            expander-mcp list                  List saved prompts\n\
+           expander-mcp history <name>        List saved backup revisions for a prompt\n\
+           expander-mcp restore <name>        Restore a prompt from backup history\n\
            expander-mcp delete <name>         Delete a prompt\n\
            expander-mcp path                  Print the prompt directory\n\
            expander-mcp serve                 Run the stdio MCP server\n\n\

@@ -6,6 +6,9 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 const UNREADABLE_UTF8_DESCRIPTION: &str = "[unreadable: invalid UTF-8]";
+const HISTORY_DIR_NAME: &str = ".history";
+const LEGACY_BACKUP_REVISION: &str = "bak";
+const MAX_HISTORY_REVISIONS: usize = 50;
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 const WINDOWS_RESERVED_NAMES: &[&str] = &[
@@ -23,6 +26,29 @@ pub struct PromptSummary {
 pub struct PromptEntry {
     pub summary: PromptSummary,
     pub content: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct PromptRevision {
+    pub revision: String,
+    pub version: String,
+    pub description: String,
+    pub bytes: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct RestoreOutcome {
+    pub name: String,
+    pub restored_from: String,
+    pub version: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub previous_version: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+struct RevisionCandidate {
+    info: PromptRevision,
+    path: PathBuf,
 }
 
 #[derive(Debug, Clone)]
@@ -108,16 +134,9 @@ impl PromptStore {
             return Err(format!("prompt '{name}' cannot be a symbolic link"));
         }
         if destination.is_file() {
-            let backup = self.root.join(format!(".{name}.md.bak"));
-            if backup.is_symlink() {
-                return Err(format!(
-                    "backup for prompt '{name}' cannot be a symbolic link"
-                ));
-            }
             let existing = fs::read(&destination)
                 .map_err(|error| format!("could not back up {}: {error}", destination.display()))?;
-            write_atomic(&backup, &existing)
-                .map_err(|error| format!("could not back up {}: {error}", destination.display()))?;
+            self.record_backup(name, &existing)?;
         }
 
         write_atomic(&destination, content.as_bytes())
@@ -200,9 +219,15 @@ impl PromptStore {
     pub fn delete(&self, name: &str) -> Result<(), String> {
         validate_name(name)?;
         let path = self.path_for(name);
-        if path.is_symlink() {
-            return Err(format!("prompt '{name}' cannot be a symbolic link"));
-        }
+        ensure_not_symlink(&path, &format!("prompt '{name}'"))?;
+        let existing = fs::read(&path).map_err(|error| {
+            if error.kind() == std::io::ErrorKind::NotFound {
+                format!("prompt '{name}' was not found")
+            } else {
+                format!("could not read {}: {error}", path.display())
+            }
+        })?;
+        self.record_backup(name, &existing)?;
         fs::remove_file(&path).map_err(|error| {
             if error.kind() == std::io::ErrorKind::NotFound {
                 format!("prompt '{name}' was not found")
@@ -212,8 +237,277 @@ impl PromptStore {
         })
     }
 
+    /// Lists saved backup revisions for `name`, ordered newest first.
+    pub fn history(&self, name: &str, limit: Option<usize>) -> Result<Vec<PromptRevision>, String> {
+        validate_name(name)?;
+        if limit == Some(0) {
+            return Err("limit must be at least 1".into());
+        }
+        let mut revisions: Vec<PromptRevision> = self
+            .revision_candidates(name)?
+            .into_iter()
+            .map(|candidate| candidate.info)
+            .collect();
+        if let Some(limit) = limit {
+            revisions.truncate(limit);
+        }
+        Ok(revisions)
+    }
+
+    /// Restores a prompt from its latest backup or a specific revision ID / version hash.
+    /// When `expected_version` is given, the restore fails if the current prompt changed.
+    pub fn restore_checked(
+        &self,
+        name: &str,
+        revision: Option<&str>,
+        expected_version: Option<&str>,
+    ) -> Result<RestoreOutcome, String> {
+        validate_name(name)?;
+        if let Some(selector) = revision {
+            validate_revision_selector(selector)?;
+        }
+
+        let destination = self.path_for(name);
+        ensure_not_symlink(&destination, &format!("prompt '{name}'"))?;
+
+        let current_bytes = match fs::read(&destination) {
+            Ok(bytes) => Some(bytes),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+            Err(error) => return Err(format!("could not read {}: {error}", destination.display())),
+        };
+        let previous_version = current_bytes.as_deref().map(version_bytes);
+
+        if let Some(expected) = expected_version {
+            match previous_version.as_deref() {
+                Some(current) if current == expected => {}
+                Some(_) => {
+                    return Err(format!(
+                        "prompt '{name}' changed since it was read; read it again and reapply the change"
+                    ));
+                }
+                None => return Err(format!("prompt '{name}' was not found")),
+            }
+        }
+
+        let candidates = self.revision_candidates(name)?;
+        if candidates.is_empty() {
+            return Err(format!("no backup history found for prompt '{name}'"));
+        }
+
+        let chosen = match revision {
+            None => &candidates[0],
+            Some(selector) => candidates
+                .iter()
+                .find(|candidate| {
+                    candidate.info.revision == selector || candidate.info.version == selector
+                })
+                .ok_or_else(|| {
+                    format!("backup revision '{selector}' was not found for prompt '{name}'")
+                })?,
+        };
+
+        ensure_not_symlink(
+            &chosen.path,
+            &format!(
+                "backup revision '{}' for prompt '{name}'",
+                chosen.info.revision
+            ),
+        )?;
+        let restored_bytes = fs::read(&chosen.path).map_err(|error| {
+            format!(
+                "could not read backup revision '{}' for prompt '{name}': {error}",
+                chosen.info.revision
+            )
+        })?;
+        let restored_content = String::from_utf8(restored_bytes).map_err(|_| {
+            format!(
+                "backup revision '{}' for prompt '{name}' is corrupted (not valid UTF-8)",
+                chosen.info.revision
+            )
+        })?;
+        if restored_content.trim().is_empty() {
+            return Err(format!(
+                "backup revision '{}' for prompt '{name}' is empty",
+                chosen.info.revision
+            ));
+        }
+
+        fs::create_dir_all(&self.root)
+            .map_err(|error| format!("could not create {}: {error}", self.root.display()))?;
+        ensure_not_symlink(&destination, &format!("prompt '{name}'"))?;
+
+        if let Some(existing) = current_bytes {
+            self.record_backup(name, &existing)?;
+        }
+
+        write_atomic(&destination, restored_content.as_bytes())?;
+
+        Ok(RestoreOutcome {
+            name: name.to_string(),
+            restored_from: chosen.info.revision.clone(),
+            version: version(&restored_content),
+            previous_version,
+        })
+    }
+
+    fn record_backup(&self, name: &str, existing: &[u8]) -> Result<(), String> {
+        let backup = self.backup_path_for(name);
+        ensure_not_symlink(&backup, &format!("backup for prompt '{name}'"))?;
+        write_atomic(&backup, existing)
+            .map_err(|error| format!("could not back up prompt '{name}': {error}"))?;
+
+        let history_root = self.history_root();
+        ensure_safe_directory(&history_root, "history directory")?;
+        let prompt_history_dir = self.history_dir_for(name);
+        ensure_safe_directory(
+            &prompt_history_dir,
+            &format!("history directory for prompt '{name}'"),
+        )?;
+
+        fs::create_dir_all(&prompt_history_dir).map_err(|error| {
+            format!("could not create {}: {error}", prompt_history_dir.display())
+        })?;
+        ensure_safe_directory(&history_root, "history directory")?;
+        ensure_safe_directory(
+            &prompt_history_dir,
+            &format!("history directory for prompt '{name}'"),
+        )?;
+
+        let existing_files = self.read_history_files(name, &prompt_history_dir)?;
+        let next_seq = existing_files
+            .iter()
+            .map(|(seq, _, _)| *seq)
+            .max()
+            .unwrap_or(0)
+            .saturating_add(1);
+        let revision_file =
+            prompt_history_dir.join(format!("{next_seq:06}-{}.md", version_bytes(existing)));
+        ensure_not_symlink(
+            &revision_file,
+            &format!("history revision for prompt '{name}'"),
+        )?;
+        write_atomic(&revision_file, existing)
+            .map_err(|error| format!("could not save history for prompt '{name}': {error}"))?;
+
+        // Prune oldest revisions beyond MAX_HISTORY_REVISIONS (best-effort under concurrency).
+        let mut all_files = self.read_history_files(name, &prompt_history_dir)?;
+        if all_files.len() > MAX_HISTORY_REVISIONS {
+            all_files
+                .sort_by(|left, right| right.0.cmp(&left.0).then_with(|| right.1.cmp(&left.1)));
+            for (_, _, old_path) in all_files.into_iter().skip(MAX_HISTORY_REVISIONS) {
+                let _ = fs::remove_file(old_path);
+            }
+        }
+
+        Ok(())
+    }
+
+    fn revision_candidates(&self, name: &str) -> Result<Vec<RevisionCandidate>, String> {
+        let history_root = self.history_root();
+        ensure_safe_directory(&history_root, "history directory")?;
+        let prompt_history_dir = self.history_dir_for(name);
+        ensure_safe_directory(
+            &prompt_history_dir,
+            &format!("history directory for prompt '{name}'"),
+        )?;
+
+        let mut indexed: Vec<(u64, RevisionCandidate)> = Vec::new();
+        if prompt_history_dir.exists() {
+            for (seq, revision, path) in self.read_history_files(name, &prompt_history_dir)? {
+                let bytes = match fs::read(&path) {
+                    Ok(bytes) => bytes,
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                    Err(error) => {
+                        return Err(format!(
+                            "could not read backup revision '{revision}' for prompt '{name}': {error}"
+                        ));
+                    }
+                };
+                let info = revision_from_bytes(revision, &bytes);
+                indexed.push((seq, RevisionCandidate { info, path }));
+            }
+        }
+        indexed.sort_by(|left, right| {
+            right
+                .0
+                .cmp(&left.0)
+                .then_with(|| right.1.info.revision.cmp(&left.1.info.revision))
+        });
+
+        let mut candidates: Vec<RevisionCandidate> = indexed
+            .into_iter()
+            .map(|(_, candidate)| candidate)
+            .collect();
+
+        let backup = self.backup_path_for(name);
+        ensure_not_symlink(&backup, &format!("backup for prompt '{name}'"))?;
+        if let Ok(meta) = fs::symlink_metadata(&backup) {
+            if meta.is_file() {
+                let bytes = fs::read(&backup).map_err(|error| {
+                    format!("could not read backup for prompt '{name}': {error}")
+                })?;
+                let info = revision_from_bytes(LEGACY_BACKUP_REVISION.to_string(), &bytes);
+                let already_present = candidates
+                    .iter()
+                    .any(|entry| entry.info.version == info.version);
+                if !already_present {
+                    candidates.insert(0, RevisionCandidate { info, path: backup });
+                }
+            }
+        }
+
+        Ok(candidates)
+    }
+
+    fn read_history_files(
+        &self,
+        name: &str,
+        dir: &Path,
+    ) -> Result<Vec<(u64, String, PathBuf)>, String> {
+        let mut files = Vec::new();
+        let entries = fs::read_dir(dir)
+            .map_err(|error| format!("could not read {}: {error}", dir.display()))?;
+        for entry in entries {
+            let entry = entry
+                .map_err(|error| format!("could not read history entry for '{name}': {error}"))?;
+            let path = entry.path();
+            let file_type = entry
+                .file_type()
+                .map_err(|error| format!("could not inspect {}: {error}", path.display()))?;
+            if file_type.is_symlink() {
+                return Err(format!(
+                    "history entry for prompt '{name}' cannot be a symbolic link"
+                ));
+            }
+            if !file_type.is_file()
+                || path.extension().and_then(|value| value.to_str()) != Some("md")
+            {
+                continue;
+            }
+            let Some(stem) = path.file_stem().and_then(|value| value.to_str()) else {
+                continue;
+            };
+            if let Some(seq) = parse_revision_stem(stem) {
+                files.push((seq, stem.to_string(), path));
+            }
+        }
+        Ok(files)
+    }
+
     fn path_for(&self, name: &str) -> PathBuf {
         self.root.join(format!("{name}.md"))
+    }
+
+    fn backup_path_for(&self, name: &str) -> PathBuf {
+        self.root.join(format!(".{name}.md.bak"))
+    }
+
+    fn history_root(&self) -> PathBuf {
+        self.root.join(HISTORY_DIR_NAME)
+    }
+
+    fn history_dir_for(&self, name: &str) -> PathBuf {
+        self.history_root().join(name)
     }
 }
 
@@ -269,15 +563,80 @@ pub fn write_atomic(destination: &Path, bytes: &[u8]) -> Result<(), String> {
 
 /// A short fingerprint of a prompt's text (64-bit FNV-1a), stable across builds.
 pub fn version(content: &str) -> String {
-    let hash = content
-        .bytes()
-        .fold(0xcbf2_9ce4_8422_2325_u64, |hash, byte| {
-            (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3)
-        });
+    version_bytes(content.as_bytes())
+}
+
+fn version_bytes(bytes: &[u8]) -> String {
+    let hash = bytes.iter().fold(0xcbf2_9ce4_8422_2325_u64, |hash, &byte| {
+        (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3)
+    });
     format!("{hash:016x}")
 }
 
-fn validate_name(name: &str) -> Result<(), String> {
+fn revision_from_bytes(revision: String, bytes: &[u8]) -> PromptRevision {
+    let description = match std::str::from_utf8(bytes) {
+        Ok(content) => first_line(content),
+        Err(_) => UNREADABLE_UTF8_DESCRIPTION.to_string(),
+    };
+    PromptRevision {
+        revision,
+        version: version_bytes(bytes),
+        description,
+        bytes: bytes.len(),
+    }
+}
+
+fn parse_revision_stem(stem: &str) -> Option<u64> {
+    let (seq_part, hash_part) = stem.split_once('-')?;
+    if seq_part.is_empty()
+        || !seq_part.bytes().all(|b| b.is_ascii_digit())
+        || hash_part.len() != 16
+        || !hash_part
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    {
+        return None;
+    }
+    seq_part.parse::<u64>().ok()
+}
+
+fn validate_revision_selector(selector: &str) -> Result<(), String> {
+    if selector.is_empty()
+        || selector.len() > 128
+        || selector.contains("..")
+        || !selector
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+    {
+        return Err(format!("invalid revision selector '{selector}'"));
+    }
+    Ok(())
+}
+
+fn ensure_not_symlink(path: &Path, label: &str) -> Result<(), String> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            Err(format!("{label} cannot be a symbolic link"))
+        }
+        Ok(_) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(format!("could not inspect {}: {error}", path.display())),
+    }
+}
+
+fn ensure_safe_directory(path: &Path, label: &str) -> Result<(), String> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            Err(format!("{label} cannot be a symbolic link"))
+        }
+        Ok(meta) if !meta.is_dir() => Err(format!("{label} must be a directory")),
+        Ok(_) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(format!("could not inspect {}: {error}", path.display())),
+    }
+}
+
+pub(crate) fn validate_name(name: &str) -> Result<(), String> {
     let mut characters = name.chars();
     let Some(first) = characters.next() else {
         return Err("prompt name cannot be empty".into());
@@ -520,6 +879,172 @@ mod tests {
         assert_eq!(fs::read_to_string(&outside).unwrap(), "secret");
         assert_eq!(store.get("real").unwrap(), "original");
 
+        let _ = fs::remove_file(&outside);
+    }
+
+    #[test]
+    fn records_ordered_backup_history_and_restores_revisions() {
+        let test = TestStore::new();
+        let store = &test.store;
+
+        store.set("review", "Version one.").unwrap();
+        assert!(store.history("review", None).unwrap().is_empty());
+
+        store.set("review", "Version two.").unwrap();
+        store.set("review", "Version three.").unwrap();
+
+        let revisions = store.history("review", None).unwrap();
+        assert_eq!(revisions.len(), 2);
+        assert_eq!(revisions[0].description, "Version two.");
+        assert_eq!(revisions[0].version, version("Version two."));
+        assert_eq!(revisions[1].description, "Version one.");
+        assert_eq!(revisions[1].version, version("Version one."));
+
+        // Limit restricts returned revisions without losing older ones.
+        let limited = store.history("review", Some(1)).unwrap();
+        assert_eq!(limited.len(), 1);
+        assert_eq!(limited[0], revisions[0]);
+        assert!(store.history("review", Some(0)).is_err());
+
+        // Stale expected_version is refused without modifying current content.
+        let stale = store.restore_checked("review", None, Some(&version("Version one.")));
+        assert!(stale.is_err());
+        assert_eq!(store.get("review").unwrap(), "Version three.");
+
+        // Restore specific older revision by version hash with matching expected_version.
+        let current_ver = version("Version three.");
+        let restored = store
+            .restore_checked("review", Some(&revisions[1].version), Some(&current_ver))
+            .unwrap();
+        assert_eq!(restored.restored_from, revisions[1].revision);
+        assert_eq!(restored.version, version("Version one."));
+        assert_eq!(
+            restored.previous_version.as_deref(),
+            Some(current_ver.as_str())
+        );
+        assert_eq!(store.get("review").unwrap(), "Version one.");
+
+        // Restoring saved the overwritten "Version three." as the newest backup.
+        let after_restore = store.history("review", None).unwrap();
+        assert_eq!(after_restore.len(), 3);
+        assert_eq!(after_restore[0].version, version("Version three."));
+
+        // Restoring with None picks the latest backup ("Version three.").
+        let undo = store.restore_checked("review", None, None).unwrap();
+        assert_eq!(undo.version, version("Version three."));
+        assert_eq!(store.get("review").unwrap(), "Version three.");
+    }
+
+    #[test]
+    fn supports_legacy_single_bak_file_and_recovering_deleted_prompts() {
+        let test = TestStore::new();
+        let store = &test.store;
+
+        // Legacy prompt with only .legacy.md.bak and no .history directory.
+        store.set("legacy", "Current text.").unwrap();
+        fs::write(store.root().join(".legacy.md.bak"), "Legacy backup.").unwrap();
+
+        let history = store.history("legacy", None).unwrap();
+        assert_eq!(history.len(), 1);
+        assert_eq!(history[0].revision, LEGACY_BACKUP_REVISION);
+        assert_eq!(history[0].description, "Legacy backup.");
+
+        let outcome = store.restore_checked("legacy", Some("bak"), None).unwrap();
+        assert_eq!(outcome.restored_from, "bak");
+        assert_eq!(store.get("legacy").unwrap(), "Legacy backup.");
+
+        // Deleting a prompt preserves a backup so it can be restored.
+        store.delete("legacy").unwrap();
+        assert!(store.get("legacy").is_err());
+        // Passing expected_version when prompt does not exist must fail.
+        assert!(
+            store
+                .restore_checked("legacy", None, Some(&version("Legacy backup.")))
+                .is_err()
+        );
+        let recovered = store.restore_checked("legacy", None, None).unwrap();
+        assert_eq!(recovered.previous_version, None);
+        assert_eq!(store.get("legacy").unwrap(), "Legacy backup.");
+    }
+
+    #[test]
+    fn rejects_invalid_revision_selectors_and_corrupted_backups() {
+        let test = TestStore::new();
+        let store = &test.store;
+
+        store.set("notes", "First.").unwrap();
+        store.set("notes", "Second.").unwrap();
+
+        for bad in ["", "../escape", "a/b", "a\\b", "has space"] {
+            assert!(
+                store.restore_checked("notes", Some(bad), None).is_err(),
+                "expected '{bad}' to be rejected"
+            );
+        }
+        assert!(
+            store
+                .restore_checked("notes", Some("nonexistent"), None)
+                .is_err()
+        );
+
+        // Corrupt the latest backup file with invalid UTF-8.
+        let history_dir = store.root().join(HISTORY_DIR_NAME).join("notes");
+        let bad_rev = history_dir.join("000099-deadbeef00000000.md");
+        fs::write(&bad_rev, [0xff, 0xfe, 0xfd]).unwrap();
+
+        let listed = store.history("notes", None).unwrap();
+        assert_eq!(listed[0].description, UNREADABLE_UTF8_DESCRIPTION);
+        let err = store
+            .restore_checked("notes", Some("000099-deadbeef00000000"), None)
+            .unwrap_err();
+        assert!(err.contains("not valid UTF-8"), "unexpected: {err}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rejects_symlinks_in_history_directory_and_revisions() {
+        use std::os::unix::fs::symlink;
+
+        let test = TestStore::new();
+        let store = &test.store;
+        store.set("safe", "v1").unwrap();
+        store.set("safe", "v2").unwrap();
+
+        let outside = env::temp_dir().join(format!(
+            "expander-mcp-history-outside-{}-{}.txt",
+            std::process::id(),
+            TEMP_COUNTER.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::write(&outside, "secret-data").unwrap();
+
+        // Symlinked revision file must fail history and restore.
+        let rev_link = store
+            .root()
+            .join(HISTORY_DIR_NAME)
+            .join("safe")
+            .join("000099-0123456789abcdef.md");
+        symlink(&outside, &rev_link).unwrap();
+        assert!(store.history("safe", None).is_err());
+        assert!(store.restore_checked("safe", None, None).is_err());
+        let _ = fs::remove_file(&rev_link);
+
+        // Symlinked prompt history dir must fail set, history, and restore.
+        let prompt_hist = store.root().join(HISTORY_DIR_NAME).join("safe");
+        fs::remove_dir_all(&prompt_hist).unwrap();
+        symlink(env::temp_dir(), &prompt_hist).unwrap();
+        assert!(store.history("safe", None).is_err());
+        assert!(store.set("safe", "v3").is_err());
+        assert!(store.restore_checked("safe", None, None).is_err());
+        let _ = fs::remove_file(&prompt_hist);
+
+        // Symlinked .history root must fail.
+        let hist_root = store.root().join(HISTORY_DIR_NAME);
+        fs::remove_dir_all(&hist_root).unwrap();
+        symlink(env::temp_dir(), &hist_root).unwrap();
+        assert!(store.history("safe", None).is_err());
+        assert!(store.set("safe", "v3").is_err());
+
+        assert_eq!(fs::read_to_string(&outside).unwrap(), "secret-data");
         let _ = fs::remove_file(&outside);
     }
 }
