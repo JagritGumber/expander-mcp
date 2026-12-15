@@ -8,6 +8,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 const UNREADABLE_UTF8_DESCRIPTION: &str = "[unreadable: invalid UTF-8]";
 const HISTORY_DIR_NAME: &str = ".history";
 const LEGACY_BACKUP_REVISION: &str = "bak";
+const CURSOR_PREFIX: &str = "after:";
 const MAX_HISTORY_REVISIONS: usize = 50;
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -26,6 +27,21 @@ pub struct PromptSummary {
 pub struct PromptEntry {
     pub summary: PromptSummary,
     pub content: Option<String>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct ListQuery<'a> {
+    pub prefix: Option<&'a str>,
+    pub query: Option<&'a str>,
+    pub cursor: Option<&'a str>,
+    pub limit: Option<usize>,
+}
+
+#[derive(Debug, Clone)]
+pub struct PromptPage {
+    pub entries: Vec<PromptEntry>,
+    pub next_cursor: Option<String>,
+    pub total_matched: usize,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -214,6 +230,69 @@ impl PromptStore {
 
         prompts.sort_by(|left, right| left.summary.name.cmp(&right.summary.name));
         Ok(prompts)
+    }
+
+    /// Lists prompts filtered by optional prefix and case-insensitive substring query,
+    /// with deterministic keyset cursor pagination.
+    pub fn list_page(&self, params: &ListQuery<'_>) -> Result<PromptPage, String> {
+        if params.limit == Some(0) {
+            return Err("limit must be at least 1".into());
+        }
+        let after_name = match params.cursor {
+            None => None,
+            Some(raw) => Some(decode_cursor(raw)?),
+        };
+        let prefix = params.prefix.filter(|value| !value.is_empty());
+        let needle = params
+            .query
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_lowercase);
+
+        let mut matched: Vec<PromptEntry> = self
+            .list_entries()?
+            .into_iter()
+            .filter(|entry| {
+                if let Some(prefix) = prefix {
+                    if !entry.summary.name.starts_with(prefix) {
+                        return false;
+                    }
+                }
+                if let Some(needle) = needle.as_deref() {
+                    let in_name = entry.summary.name.to_lowercase().contains(needle);
+                    let in_desc = entry.summary.description.to_lowercase().contains(needle);
+                    let in_body = entry
+                        .content
+                        .as_deref()
+                        .is_some_and(|text| text.to_lowercase().contains(needle));
+                    if !(in_name || in_desc || in_body) {
+                        return false;
+                    }
+                }
+                true
+            })
+            .collect();
+
+        let total_matched = matched.len();
+        if let Some(after) = after_name {
+            matched.retain(|entry| entry.summary.name.as_str() > after);
+        }
+
+        let next_cursor = match params.limit {
+            Some(limit) if matched.len() > limit => {
+                matched.truncate(limit);
+                matched
+                    .last()
+                    .map(|entry| encode_cursor(&entry.summary.name))
+            }
+            _ => None,
+        };
+
+        Ok(PromptPage {
+            entries: matched,
+            next_cursor,
+            total_matched,
+        })
     }
 
     pub fn delete(&self, name: &str) -> Result<(), String> {
@@ -598,6 +677,18 @@ fn parse_revision_stem(stem: &str) -> Option<u64> {
         return None;
     }
     seq_part.parse::<u64>().ok()
+}
+
+fn encode_cursor(name: &str) -> String {
+    format!("{CURSOR_PREFIX}{name}")
+}
+
+fn decode_cursor(cursor: &str) -> Result<&str, String> {
+    let Some(name) = cursor.strip_prefix(CURSOR_PREFIX) else {
+        return Err(format!("invalid cursor '{cursor}'"));
+    };
+    validate_name(name).map_err(|_| format!("invalid cursor '{cursor}'"))?;
+    Ok(name)
 }
 
 fn validate_revision_selector(selector: &str) -> Result<(), String> {
@@ -1046,5 +1137,156 @@ mod tests {
 
         assert_eq!(fs::read_to_string(&outside).unwrap(), "secret-data");
         let _ = fs::remove_file(&outside);
+    }
+
+    #[test]
+    fn filters_by_prefix_and_query_and_paginates_deterministically() {
+        let test = TestStore::new();
+        let store = &test.store;
+
+        for idx in 0..25 {
+            let group = if idx % 2 == 0 { "review" } else { "deploy" };
+            let name = format!("{group}-{idx:02}");
+            let focus = if idx % 3 == 0 { "Security" } else { "Speed" };
+            store
+                .set(&name, &format!("Prompt {idx}\nCheck for {focus} issues."))
+                .unwrap();
+        }
+
+        // Prefix filter matches only review-* prompts in deterministic sorted order.
+        let prefix_page = store
+            .list_page(&ListQuery {
+                prefix: Some("review-"),
+                ..ListQuery::default()
+            })
+            .unwrap();
+        assert_eq!(prefix_page.total_matched, 13);
+        assert_eq!(prefix_page.entries.len(), 13);
+        assert!(prefix_page.next_cursor.is_none());
+        assert!(
+            prefix_page
+                .entries
+                .iter()
+                .all(|entry| entry.summary.name.starts_with("review-"))
+        );
+
+        // Case-insensitive query searches across prompt body as well as name.
+        let combined = store
+            .list_page(&ListQuery {
+                prefix: Some("review-"),
+                query: Some("security"),
+                ..ListQuery::default()
+            })
+            .unwrap();
+        let expected_names: Vec<String> = (0..25)
+            .filter(|i| i % 2 == 0 && i % 3 == 0)
+            .map(|i| format!("review-{i:02}"))
+            .collect();
+        let actual_names: Vec<String> = combined
+            .entries
+            .iter()
+            .map(|entry| entry.summary.name.clone())
+            .collect();
+        assert_eq!(actual_names, expected_names);
+        assert_eq!(combined.total_matched, expected_names.len());
+
+        // Paginate across all 25 prompts with page size 6 (5 pages: 6, 6, 6, 6, 1).
+        let mut collected = Vec::new();
+        let mut cursor: Option<String> = None;
+        let mut pages = 0;
+        loop {
+            let page = store
+                .list_page(&ListQuery {
+                    cursor: cursor.as_deref(),
+                    limit: Some(6),
+                    ..ListQuery::default()
+                })
+                .unwrap();
+            assert_eq!(page.total_matched, 25);
+            pages += 1;
+            collected.extend(page.entries.into_iter().map(|entry| entry.summary.name));
+            cursor = page.next_cursor;
+            if cursor.is_none() {
+                break;
+            }
+        }
+        assert_eq!(pages, 5);
+        assert_eq!(collected.len(), 25);
+        let mut sorted = collected.clone();
+        sorted.sort();
+        assert_eq!(collected, sorted);
+
+        // Exact divisor page size emits no dangling nextCursor on the last page.
+        let exact = store
+            .list_page(&ListQuery {
+                limit: Some(25),
+                ..ListQuery::default()
+            })
+            .unwrap();
+        assert_eq!(exact.entries.len(), 25);
+        assert!(exact.next_cursor.is_none());
+    }
+
+    #[test]
+    fn keyset_cursor_survives_deletions_and_rejects_invalid_cursors_or_limits() {
+        let test = TestStore::new();
+        let store = &test.store;
+        for name in ["a", "b", "c", "d", "e"] {
+            store.set(name, &format!("Prompt {name}")).unwrap();
+        }
+
+        let first = store
+            .list_page(&ListQuery {
+                limit: Some(2),
+                ..ListQuery::default()
+            })
+            .unwrap();
+        assert_eq!(
+            first
+                .entries
+                .iter()
+                .map(|e| e.summary.name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["a", "b"]
+        );
+        let cursor = first.next_cursor.unwrap();
+
+        // Deleting an already-seen item does not shift or skip items on the next page.
+        store.delete("a").unwrap();
+        let second = store
+            .list_page(&ListQuery {
+                cursor: Some(&cursor),
+                limit: Some(2),
+                ..ListQuery::default()
+            })
+            .unwrap();
+        assert_eq!(
+            second
+                .entries
+                .iter()
+                .map(|e| e.summary.name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["c", "d"]
+        );
+
+        for bad_cursor in ["", "bogus", "after:", "after:../escape", "after:.hidden"] {
+            assert!(
+                store
+                    .list_page(&ListQuery {
+                        cursor: Some(bad_cursor),
+                        ..ListQuery::default()
+                    })
+                    .is_err(),
+                "expected cursor '{bad_cursor}' to fail"
+            );
+        }
+        assert!(
+            store
+                .list_page(&ListQuery {
+                    limit: Some(0),
+                    ..ListQuery::default()
+                })
+                .is_err()
+        );
     }
 }

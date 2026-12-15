@@ -9,7 +9,7 @@ use std::env;
 use std::io::{self, Read};
 use std::process::ExitCode;
 
-use store::PromptStore;
+use store::{ListQuery, PromptStore};
 
 fn main() -> ExitCode {
     match run() {
@@ -185,15 +185,91 @@ fn cli_show(args: &[String]) -> Result<(), String> {
 }
 
 fn cli_list(args: &[String]) -> Result<(), String> {
-    if !args.is_empty() {
-        return Err("usage: expander-mcp list".into());
+    let mut prefix: Option<String> = None;
+    let mut query: Option<String> = None;
+    let mut cursor: Option<String> = None;
+    let mut limit: Option<usize> = None;
+    let mut as_json = false;
+
+    let mut index = 0;
+    while index < args.len() {
+        let arg = args[index].as_str();
+        if arg == "--json" {
+            as_json = true;
+            index += 1;
+        } else if arg == "--prefix" {
+            prefix = Some(take_flag_value("--prefix", args.get(index + 1))?.to_string());
+            index += 2;
+        } else if let Some(value) = arg.strip_prefix("--prefix=") {
+            prefix = Some(require_non_empty_value("--prefix", value)?.to_string());
+            index += 1;
+        } else if arg == "--query" {
+            query = Some(take_flag_value("--query", args.get(index + 1))?.to_string());
+            index += 2;
+        } else if let Some(value) = arg.strip_prefix("--query=") {
+            query = Some(require_non_empty_value("--query", value)?.to_string());
+            index += 1;
+        } else if arg == "--cursor" {
+            cursor = Some(take_flag_value("--cursor", args.get(index + 1))?.to_string());
+            index += 2;
+        } else if let Some(value) = arg.strip_prefix("--cursor=") {
+            cursor = Some(require_non_empty_value("--cursor", value)?.to_string());
+            index += 1;
+        } else if arg == "--limit" {
+            let value = args
+                .get(index + 1)
+                .ok_or_else(|| "missing value for --limit".to_string())?;
+            limit = Some(parse_positive_usize("--limit", value)?);
+            index += 2;
+        } else if let Some(value) = arg.strip_prefix("--limit=") {
+            limit = Some(parse_positive_usize("--limit", value)?);
+            index += 1;
+        } else {
+            return Err(
+                "usage: expander-mcp list [--prefix <p>] [--query <q>] [--limit <n>] [--cursor <c>] [--json]"
+                    .into(),
+            );
+        }
     }
-    for prompt in PromptStore::from_environment()?.list()? {
+
+    let page = PromptStore::from_environment()?.list_page(&ListQuery {
+        prefix: prefix.as_deref(),
+        query: query.as_deref(),
+        cursor: cursor.as_deref(),
+        limit,
+    })?;
+
+    if as_json {
+        let summaries: Vec<_> = page
+            .entries
+            .into_iter()
+            .map(|entry| entry.summary)
+            .collect();
+        let mut payload = json!({
+            "prompts": summaries,
+            "total": page.total_matched,
+        });
+        if let Some(next_cursor) = page.next_cursor {
+            payload["nextCursor"] = json!(next_cursor);
+        }
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&payload)
+                .map_err(|error| format!("could not encode list output: {error}"))?
+        );
+        return Ok(());
+    }
+
+    for entry in page.entries {
+        let prompt = entry.summary;
         if prompt.description.is_empty() {
             println!("{}", prompt.name);
         } else {
             println!("{:<24} {}", prompt.name, prompt.description);
         }
+    }
+    if let Some(next_cursor) = page.next_cursor {
+        println!("nextCursor: {next_cursor}");
     }
     Ok(())
 }
@@ -339,6 +415,13 @@ fn require_non_empty_flag<'a>(flag: &str, value: &'a str) -> Result<&'a str, Str
     Ok(value)
 }
 
+fn require_non_empty_value<'a>(flag: &str, value: &'a str) -> Result<&'a str, String> {
+    if value.is_empty() {
+        return Err(format!("invalid value for {flag}: cannot be empty"));
+    }
+    Ok(value)
+}
+
 fn parse_positive_usize(flag: &str, value: &str) -> Result<usize, String> {
     let parsed = value
         .parse::<usize>()
@@ -358,7 +441,7 @@ fn print_help() {
            expander-mcp set <name> <prompt>   Save or replace a prompt\n\
            expander-mcp get <name> [args]     Print an expanded prompt\n\
            expander-mcp show <name>           Print a prompt's template and its blanks\n\
-           expander-mcp list                  List saved prompts\n\
+           expander-mcp list [options]        List, search, or paginate saved prompts\n\
            expander-mcp history <name>        List saved backup revisions for a prompt\n\
            expander-mcp restore <name>        Restore a prompt from backup history\n\
            expander-mcp delete <name>         Delete a prompt\n\
