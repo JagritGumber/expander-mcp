@@ -146,7 +146,7 @@ fn cli_get(args: &[String]) -> Result<(), String> {
     let Some(name) = args.first() else {
         return Err("usage: expander-mcp get <name> [arguments...]".into());
     };
-    let doc = PromptStore::from_environment()?.get_document(name)?;
+    let store = PromptStore::from_environment()?;
     let extra = args.get(1..).unwrap_or_default();
     let arguments = extra.join(" ");
     // Preserve shell-quoted `KEY=value with spaces` arguments that the shell
@@ -163,7 +163,7 @@ fn cli_get(args: &[String]) -> Result<(), String> {
             }
         }
     }
-    let expansion = template::expand_with(&doc.body, &arguments, &named);
+    let expansion = store.expand_prompt(name, &arguments, &named)?;
     print!("{}", expansion.text);
     if !expansion.text.ends_with('\n') {
         println!();
@@ -238,6 +238,10 @@ fn cli_show(args: &[String]) -> Result<(), String> {
     }
     if !positional.is_empty() {
         println!("\nPositional: {}", positional.join(", "));
+    }
+    let included = template::includes(&doc.body);
+    if !included.is_empty() {
+        println!("\nIncludes: {}", included.join(", "));
     }
     let issues = template::validate_template(&doc.body);
     if !issues.is_empty() {

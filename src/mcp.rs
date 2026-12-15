@@ -299,8 +299,7 @@ fn execute_tool(store: &PromptStore, params: &Value) -> Result<(Value, Option<St
         "expand_prompt" => {
             let prompt_name = required_string(&arguments, "name")?;
             let values = optional_string(&arguments, "arguments")?.unwrap_or_default();
-            let doc = store.get_document(prompt_name)?;
-            let expansion = template::expand(&doc.body, values);
+            let expansion = store.expand_prompt(prompt_name, values, &HashMap::new())?;
             let text = expansion.text.clone() + &unresolved_note(&expansion.unresolved);
             Ok((
                 json!({"name":prompt_name,"prompt":expansion.text,"unresolved":expansion.unresolved}),
@@ -311,6 +310,7 @@ fn execute_tool(store: &PromptStore, params: &Value) -> Result<(Value, Option<St
             let prompt_name = required_string(&arguments, "name")?;
             let doc = store.get_document(prompt_name)?;
             let warnings = template::validate_template(&doc.body);
+            let included = template::includes(&doc.body);
             let mut payload = json!({
                 "name": prompt_name,
                 "prompt": doc.body,
@@ -323,6 +323,9 @@ fn execute_tool(store: &PromptStore, params: &Value) -> Result<(Value, Option<St
             }
             if let Some(description) = doc.metadata.description {
                 payload["description"] = json!(description);
+            }
+            if !included.is_empty() {
+                payload["includes"] = json!(included);
             }
             if !warnings.is_empty() {
                 payload["warnings"] = json!(warnings);
@@ -515,11 +518,14 @@ fn list_mcp_prompts(store: &PromptStore, params: &Value) -> Result<Value, String
                 .as_deref()
                 .or(entry.content.as_deref())
                 .unwrap_or_default();
+            let effective = store
+                .resolve_body(&entry.summary.name)
+                .unwrap_or_else(|_| content.to_string());
             let mut item = json!({
                 "name": entry.summary.name,
                 "title": entry.summary.name,
                 "description": entry.summary.description,
-                "arguments": prompt_arguments(content)
+                "arguments": prompt_arguments(&effective)
             });
             if !entry.summary.tags.is_empty() {
                 item["tags"] = json!(entry.summary.tags);
@@ -550,9 +556,8 @@ fn get_mcp_prompt(store: &PromptStore, params: &Value) -> Result<Value, String> 
             .as_str()
             .ok_or_else(|| "argument 'arguments' must be a string".to_string())?,
     };
-    let doc = store.get_document(name)?;
-    let prompt = doc.body;
-    let blanks: HashSet<String> = template::placeholders(&prompt)
+    let resolved = store.resolve_body(name)?;
+    let blanks: HashSet<String> = template::placeholders(&resolved)
         .into_iter()
         .map(|blank| blank.name)
         .collect();
@@ -581,7 +586,7 @@ fn get_mcp_prompt(store: &PromptStore, params: &Value) -> Result<Value, String> 
             }
         }
     }
-    let expansion = template::expand_with(&prompt, positional, &named);
+    let expansion = store.expand_prompt(name, positional, &named)?;
     Ok(json!({
         "description": format!("Expanded saved prompt '{name}'"),
         "messages": [{"role":"user","content":{"type":"text","text":expansion.text + &unresolved_note(&expansion.unresolved)}}]
@@ -1440,5 +1445,76 @@ mod tests {
             let err = call(&store, "tools/call", bad);
             assert_eq!(err["isError"], true);
         }
+    }
+
+    #[test]
+    fn mcp_expands_prompt_includes_and_rejects_cycles() {
+        let store = store();
+        save(&store, "base", "Rules for {{FOCUS=security}}.");
+        save(&store, "review", "Check {{FILE}}.\n{{> base}}");
+
+        let shown = call(
+            &store,
+            "tools/call",
+            json!({"name":"get_prompt","arguments":{"name":"review"}}),
+        );
+        assert_eq!(shown["structuredContent"]["includes"], json!(["base"]));
+
+        let expanded = call(
+            &store,
+            "tools/call",
+            json!({"name":"expand_prompt","arguments":{"name":"review","arguments":"FILE=src/mcp.rs FOCUS=perf"}}),
+        );
+        assert_eq!(
+            expanded["content"][0]["text"],
+            "Check src/mcp.rs.\nRules for perf."
+        );
+
+        let listed = call(&store, "prompts/list", json!({}));
+        let review_item = listed["prompts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|p| p["name"] == "review")
+            .unwrap();
+        let arg_names: Vec<&str> = review_item["arguments"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|a| a["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(arg_names, vec!["FILE", "FOCUS"]);
+
+        let native = call(
+            &store,
+            "prompts/get",
+            json!({"name":"review","arguments":{"FILE":"src/main.rs"}}),
+        );
+        assert_eq!(
+            native["messages"][0]["content"]["text"],
+            "Check src/main.rs.\nRules for security."
+        );
+
+        save(&store, "cyc-a", "A {{> cyc-b}}");
+        save(&store, "cyc-b", "B {{> cyc-a}}");
+        let cyc_tool = call(
+            &store,
+            "tools/call",
+            json!({"name":"expand_prompt","arguments":{"name":"cyc-a"}}),
+        );
+        assert_eq!(cyc_tool["isError"], true);
+        assert!(
+            cyc_tool["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("include cycle detected: cyc-a -> cyc-b -> cyc-a")
+        );
+
+        let cyc_native = handle_request(
+            &store,
+            &json!({"jsonrpc":"2.0","id":1,"method":"prompts/get","params":{"name":"cyc-a"}}),
+        )
+        .unwrap();
+        assert_eq!(cyc_native["error"]["code"], -32602);
     }
 }

@@ -1,5 +1,7 @@
 use crate::diff::{self, DiffStats};
+use crate::template::{self, Expansion};
 use serde::Serialize;
+use std::collections::HashMap;
 use std::env;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
@@ -227,6 +229,35 @@ impl PromptStore {
     pub fn get_document(&self, name: &str) -> Result<PromptDocument, String> {
         let raw = self.get(name)?;
         Ok(parse_document(&raw))
+    }
+
+    /// Loads `name` and recursively resolves any `{{> prompt_name}}` include directives
+    /// using stripped prompt bodies, with cycle detection and bounded recursion depth.
+    pub fn resolve_body(&self, name: &str) -> Result<String, String> {
+        let doc = self.get_document(name)?;
+        template::resolve_includes(Some(name), &doc.body, template::MAX_INCLUDE_DEPTH, |dep| {
+            self.get_document(dep).map(|included| included.body)
+        })
+        .map_err(|error| error.to_string())
+    }
+
+    /// Loads `name`, resolves `{{> prompt_name}}` includes, and expands all placeholders in one pass.
+    pub fn expand_prompt(
+        &self,
+        name: &str,
+        arguments: &str,
+        named: &HashMap<String, String>,
+    ) -> Result<Expansion, String> {
+        let doc = self.get_document(name)?;
+        template::expand_with_includes(
+            Some(name),
+            &doc.body,
+            arguments,
+            named,
+            template::MAX_INCLUDE_DEPTH,
+            |dep| self.get_document(dep).map(|included| included.body),
+        )
+        .map_err(|error| error.to_string())
     }
 
     pub fn exists(&self, name: &str) -> Result<bool, String> {
@@ -1901,5 +1932,42 @@ mod tests {
         // Invalid selector fails cleanly.
         assert!(store.diff("review", Some("../evil"), None, 3).is_err());
         assert!(store.diff("review", Some("missing-rev"), None, 3).is_err());
+    }
+
+    #[test]
+    fn expands_nested_includes_stripping_frontmatter_and_rejecting_cycles() {
+        let test = TestStore::new();
+        let store = &test.store;
+
+        store
+            .set_with_metadata(
+                "guidelines",
+                "Cite exact files for {{FOCUS=security}}.",
+                &PromptMetadata {
+                    tags: vec!["shared".into()],
+                    description: Some("Shared review rules".into()),
+                },
+                None,
+            )
+            .unwrap();
+        store
+            .set("review", "Inspect {{FILE}}.\n{{> guidelines}}")
+            .unwrap();
+
+        let expanded = store
+            .expand_prompt("review", "FILE=src/store.rs", &HashMap::new())
+            .unwrap();
+        assert_eq!(
+            expanded.text,
+            "Inspect src/store.rs.\nCite exact files for security."
+        );
+        assert!(expanded.unresolved.is_empty());
+
+        store.set("loop-a", "A {{> loop-b}}").unwrap();
+        store.set("loop-b", "B {{> loop-a}}").unwrap();
+        let err = store
+            .expand_prompt("loop-a", "", &HashMap::new())
+            .unwrap_err();
+        assert!(err.contains("include cycle detected: loop-a -> loop-b -> loop-a"));
     }
 }

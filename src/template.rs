@@ -1,11 +1,77 @@
 use serde::Serialize;
 use std::collections::{HashMap, HashSet};
+use std::fmt;
 
 /// Longest `{{...}}` the scanner looks across, which keeps scanning linear in the prompt size.
 const MAX_BRACES: usize = 256;
 
 /// Maximum byte length of a named template parameter identifier.
 pub const MAX_PARAM_NAME_LEN: usize = 64;
+
+/// Maximum nested include depth for `{{> prompt_name}}` composition.
+pub const MAX_INCLUDE_DEPTH: usize = 8;
+
+/// Maximum expanded size in bytes produced by recursive include resolution (1 MiB).
+pub const MAX_INCLUDED_BYTES: usize = 1_048_576;
+
+/// Errors returned while resolving `{{> prompt_name}}` include directives.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum IncludeError {
+    InvalidName {
+        name: String,
+        reason: String,
+    },
+    Cycle {
+        chain: Vec<String>,
+    },
+    MaxDepthExceeded {
+        name: String,
+        max_depth: usize,
+        chain: Vec<String>,
+    },
+    SizeLimitExceeded {
+        max_bytes: usize,
+    },
+    LoadFailed {
+        name: String,
+        message: String,
+    },
+}
+
+impl fmt::Display for IncludeError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::InvalidName { name, reason } => {
+                write!(f, "invalid include target '{name}': {reason}")
+            }
+            Self::Cycle { chain } => {
+                write!(f, "include cycle detected: {}", chain.join(" -> "))
+            }
+            Self::MaxDepthExceeded {
+                name,
+                max_depth,
+                chain,
+            } => {
+                write!(
+                    f,
+                    "maximum include depth ({max_depth}) exceeded while including '{name}' ({})",
+                    chain.join(" -> ")
+                )
+            }
+            Self::SizeLimitExceeded { max_bytes } => {
+                write!(
+                    f,
+                    "expanded include size exceeded limit of {max_bytes} bytes"
+                )
+            }
+            Self::LoadFailed { name, message } => {
+                write!(f, "could not include prompt '{name}': {message}")
+            }
+        }
+    }
+}
+
+impl std::error::Error for IncludeError {}
 
 /// A named blank or parameter in a saved prompt.
 ///
@@ -45,13 +111,80 @@ pub struct Expansion {
     pub unresolved: Vec<Placeholder>,
 }
 
+#[cfg(test)]
 pub fn expand(prompt: &str, arguments: &str) -> Expansion {
     expand_with(prompt, arguments, &HashMap::new())
 }
 
 /// Expands `prompt` in a single pass, so substituted values are never expanded again.
 /// `named` values (from MCP `prompts/get`) take precedence over `NAME=value` tokens.
+#[cfg(test)]
 pub fn expand_with(prompt: &str, arguments: &str, named: &HashMap<String, String>) -> Expansion {
+    expand_segments(
+        &[ResolvedSegment::Template(prompt.to_string())],
+        arguments,
+        named,
+    )
+}
+
+/// Resolves `{{> prompt_name}}` include directives recursively with cycle detection,
+/// bounded recursion depth, and bounded total output size.
+pub fn resolve_includes<F>(
+    root_name: Option<&str>,
+    prompt: &str,
+    max_depth: usize,
+    mut loader: F,
+) -> Result<String, IncludeError>
+where
+    F: FnMut(&str) -> Result<String, String>,
+{
+    let segments = resolve_include_segments(root_name, prompt, max_depth, &mut loader)?;
+    let total_len: usize = segments.iter().map(ResolvedSegment::len).sum();
+    let mut out = String::with_capacity(total_len);
+    for segment in segments {
+        match segment {
+            ResolvedSegment::Literal(text) | ResolvedSegment::Template(text) => out.push_str(&text),
+        }
+    }
+    Ok(out)
+}
+
+/// Resolves `{{> prompt_name}}` include directives and expands all placeholders in a single pass,
+/// so argument values containing `{{> ...}}` are never expanded as includes.
+pub fn expand_with_includes<F>(
+    root_name: Option<&str>,
+    prompt: &str,
+    arguments: &str,
+    named: &HashMap<String, String>,
+    max_depth: usize,
+    mut loader: F,
+) -> Result<Expansion, IncludeError>
+where
+    F: FnMut(&str) -> Result<String, String>,
+{
+    let segments = resolve_include_segments(root_name, prompt, max_depth, &mut loader)?;
+    Ok(expand_segments(&segments, arguments, named))
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ResolvedSegment {
+    Literal(String),
+    Template(String),
+}
+
+impl ResolvedSegment {
+    fn len(&self) -> usize {
+        match self {
+            Self::Literal(text) | Self::Template(text) => text.len(),
+        }
+    }
+}
+
+fn expand_segments(
+    segments: &[ResolvedSegment],
+    arguments: &str,
+    named: &HashMap<String, String>,
+) -> Expansion {
     let parsed_tokens = tokenize_arguments(arguments);
     let mut values: HashMap<&str, &str> = parsed_tokens
         .iter()
@@ -60,11 +193,45 @@ pub fn expand_with(prompt: &str, arguments: &str, named: &HashMap<String, String
     for (key, value) in named {
         values.insert(key.as_str(), value.as_str());
     }
-    let blanks = Blanks::scan(prompt);
+    let blanks = Blanks::scan_segments(segments);
 
-    let mut text = String::with_capacity(prompt.len());
+    let capacity: usize = segments.iter().map(ResolvedSegment::len).sum();
+    let mut text = String::with_capacity(capacity);
     let mut unresolved = Vec::new();
-    let mut reported = HashSet::new();
+    let mut reported: HashSet<String> = HashSet::new();
+
+    for segment in segments {
+        match segment {
+            ResolvedSegment::Literal(literal) => text.push_str(literal),
+            ResolvedSegment::Template(prompt) => {
+                expand_template_slice(
+                    prompt,
+                    arguments,
+                    &parsed_tokens,
+                    &values,
+                    &blanks,
+                    &mut text,
+                    &mut unresolved,
+                    &mut reported,
+                );
+            }
+        }
+    }
+
+    Expansion { text, unresolved }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn expand_template_slice(
+    prompt: &str,
+    arguments: &str,
+    parsed_tokens: &[ParsedToken],
+    values: &HashMap<&str, &str>,
+    blanks: &Blanks,
+    text: &mut String,
+    unresolved: &mut Vec<Placeholder>,
+    reported: &mut HashSet<String>,
+) {
     let mut rest = prompt;
     while let Some(index) = rest.find(['\\', '$', '{']) {
         text.push_str(&rest[..index]);
@@ -112,7 +279,7 @@ pub fn expand_with(prompt: &str, arguments: &str, named: &HashMap<String, String
                     Some(value) => text.push_str(value),
                     None => {
                         text.push_str(whole);
-                        if reported.insert(blank.name.as_str()) {
+                        if reported.insert(blank.name.clone()) {
                             unresolved.push(blank.clone());
                         }
                     }
@@ -132,8 +299,241 @@ pub fn expand_with(prompt: &str, arguments: &str, named: &HashMap<String, String
         }
     }
     text.push_str(rest);
+}
 
-    Expansion { text, unresolved }
+fn resolve_include_segments<F>(
+    root_name: Option<&str>,
+    prompt: &str,
+    max_depth: usize,
+    loader: &mut F,
+) -> Result<Vec<ResolvedSegment>, IncludeError>
+where
+    F: FnMut(&str) -> Result<String, String>,
+{
+    let mut stack = Vec::new();
+    if let Some(name) = root_name {
+        stack.push(name.to_string());
+    }
+    let mut segments = Vec::new();
+    let mut total_bytes = 0usize;
+    resolve_include_recursive(
+        prompt,
+        0,
+        max_depth,
+        &mut stack,
+        &mut segments,
+        &mut total_bytes,
+        loader,
+    )?;
+    Ok(segments)
+}
+
+fn push_segment(
+    segments: &mut Vec<ResolvedSegment>,
+    total_bytes: &mut usize,
+    is_literal: bool,
+    chunk: &str,
+) -> Result<(), IncludeError> {
+    if chunk.is_empty() {
+        return Ok(());
+    }
+    let next = total_bytes.saturating_add(chunk.len());
+    if next > MAX_INCLUDED_BYTES {
+        return Err(IncludeError::SizeLimitExceeded {
+            max_bytes: MAX_INCLUDED_BYTES,
+        });
+    }
+    *total_bytes = next;
+    match (is_literal, segments.last_mut()) {
+        (true, Some(ResolvedSegment::Literal(existing))) => existing.push_str(chunk),
+        (false, Some(ResolvedSegment::Template(existing))) => existing.push_str(chunk),
+        (true, _) => segments.push(ResolvedSegment::Literal(chunk.to_string())),
+        (false, _) => segments.push(ResolvedSegment::Template(chunk.to_string())),
+    }
+    Ok(())
+}
+
+fn resolve_include_recursive<F>(
+    prompt: &str,
+    depth: usize,
+    max_depth: usize,
+    stack: &mut Vec<String>,
+    segments: &mut Vec<ResolvedSegment>,
+    total_bytes: &mut usize,
+    loader: &mut F,
+) -> Result<(), IncludeError>
+where
+    F: FnMut(&str) -> Result<String, String>,
+{
+    let mut rest = prompt;
+    while let Some(index) = rest.find(['\\', '{']) {
+        push_segment(segments, total_bytes, false, &rest[..index])?;
+        rest = &rest[index..];
+
+        if rest.starts_with('\\') {
+            let slash_count = rest.bytes().take_while(|&b| b == b'\\').count();
+            let after_slashes = &rest[slash_count..];
+            if let Some((inner, after)) = braces(after_slashes) {
+                if let Some(include_res) = parse_include(inner) {
+                    if slash_count % 2 == 1 {
+                        // Odd backslash run escapes `{{`; keep verbatim so expand_with unescapes it.
+                        push_segment(segments, total_bytes, false, &rest[..slash_count + 2])?;
+                        rest = &after_slashes[2..];
+                        continue;
+                    }
+                    // Even backslash run emits literal backslashes and resolves the include.
+                    let literal_slashes = "\\".repeat(slash_count / 2);
+                    push_segment(segments, total_bytes, true, &literal_slashes)?;
+                    resolve_single_include(
+                        inner,
+                        include_res,
+                        depth,
+                        max_depth,
+                        stack,
+                        segments,
+                        total_bytes,
+                        loader,
+                    )?;
+                    rest = after;
+                    continue;
+                }
+            }
+            // Non-include escape sequence: preserve verbatim for expand_with.
+            if after_slashes.starts_with("{{") && slash_count % 2 == 1 {
+                push_segment(segments, total_bytes, false, &rest[..slash_count + 2])?;
+                rest = &after_slashes[2..];
+            } else {
+                push_segment(segments, total_bytes, false, &rest[..slash_count])?;
+                rest = after_slashes;
+            }
+            continue;
+        }
+
+        if let Some((inner, after)) = braces(rest) {
+            if let Some(include_res) = parse_include(inner) {
+                resolve_single_include(
+                    inner,
+                    include_res,
+                    depth,
+                    max_depth,
+                    stack,
+                    segments,
+                    total_bytes,
+                    loader,
+                )?;
+                rest = after;
+                continue;
+            }
+        }
+
+        push_segment(segments, total_bytes, false, &rest[..1])?;
+        rest = &rest[1..];
+    }
+
+    push_segment(segments, total_bytes, false, rest)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn resolve_single_include<F>(
+    inner: &str,
+    include_res: Result<&str, String>,
+    depth: usize,
+    max_depth: usize,
+    stack: &mut Vec<String>,
+    segments: &mut Vec<ResolvedSegment>,
+    total_bytes: &mut usize,
+    loader: &mut F,
+) -> Result<(), IncludeError>
+where
+    F: FnMut(&str) -> Result<String, String>,
+{
+    let target = match include_res {
+        Ok(name) => name,
+        Err(reason) => {
+            let raw_name = inner.strip_prefix('>').unwrap_or(inner).trim().to_string();
+            return Err(IncludeError::InvalidName {
+                name: raw_name,
+                reason,
+            });
+        }
+    };
+
+    if stack.iter().any(|existing| existing == target) {
+        let mut chain = stack.clone();
+        chain.push(target.to_string());
+        return Err(IncludeError::Cycle { chain });
+    }
+    if depth >= max_depth {
+        let mut chain = stack.clone();
+        chain.push(target.to_string());
+        return Err(IncludeError::MaxDepthExceeded {
+            name: target.to_string(),
+            max_depth,
+            chain,
+        });
+    }
+
+    let child = loader(target).map_err(|message| IncludeError::LoadFailed {
+        name: target.to_string(),
+        message,
+    })?;
+    stack.push(target.to_string());
+    let result = resolve_include_recursive(
+        &child,
+        depth + 1,
+        max_depth,
+        stack,
+        segments,
+        total_bytes,
+        loader,
+    );
+    stack.pop();
+    result
+}
+
+/// Parses an include directive body (the text inside `{{...}}`).
+/// Returns `None` if `inner` is not an include directive, `Some(Ok(name))` for a valid
+/// `{{> prompt_name}}` directive, and `Some(Err(reason))` for an invalid target name.
+pub fn parse_include(inner: &str) -> Option<Result<&str, String>> {
+    let raw = inner.strip_prefix('>')?;
+    let target = raw.trim();
+    if target.is_empty() {
+        return Some(Err("include directive requires a prompt name".into()));
+    }
+    match crate::store::validate_name(target) {
+        Ok(()) => Some(Ok(target)),
+        Err(reason) => Some(Err(reason)),
+    }
+}
+
+/// Direct `{{> prompt_name}}` include targets referenced by `prompt`, in first-appearance order.
+/// Escaped directives such as `\{{> name}}` are ignored.
+pub fn includes(prompt: &str) -> Vec<String> {
+    let mut found = Vec::new();
+    let mut rest = prompt;
+    while let Some(index) = rest.find(['\\', '{']) {
+        rest = &rest[index..];
+        if rest.starts_with('\\') {
+            if let Some((_, _, after)) = scan_escape_run(rest) {
+                rest = after;
+            } else {
+                let slash_count = rest.bytes().take_while(|&b| b == b'\\').count();
+                rest = &rest[slash_count..];
+            }
+            continue;
+        }
+        if let Some((inner, after)) = braces(rest) {
+            if let Some(Ok(target)) = parse_include(inner) {
+                if !found.iter().any(|existing: &String| existing == target) {
+                    found.push(target.to_string());
+                }
+                rest = after;
+                continue;
+            }
+        }
+        rest = &rest[1..];
+    }
+    found
 }
 
 /// Every named blank in `prompt`, in first-appearance order. See [`Placeholder`].
@@ -162,9 +562,9 @@ pub fn positional(prompt: &str) -> Vec<String> {
             (Some("$ARGUMENTS".to_string()), "$ARGUMENTS".len())
         } else if let Some(position) = positional_index(rest) {
             (Some(format!("${position}")), 2)
-        } else if let Some((inner, after)) =
-            braces(rest).filter(|(inner, _)| *inner == "args" || parse(inner).is_some())
-        {
+        } else if let Some((inner, after)) = braces(rest).filter(|(inner, _)| {
+            *inner == "args" || parse(inner).is_some() || parse_include(inner).is_some()
+        }) {
             let form = (inner == "args").then(|| "{{args}}".to_string());
             (form, rest.len() - after.len())
         } else {
@@ -199,7 +599,15 @@ pub fn validate_template(prompt: &str) -> Vec<TemplateIssue> {
         match braces(rest) {
             Some((inner, after)) => {
                 let token = &rest[..rest.len() - after.len()];
-                if let Some(blank) = parse(inner) {
+                if let Some(include_res) = parse_include(inner) {
+                    if let Err(reason) = include_res {
+                        issues.push(TemplateIssue {
+                            token: token.to_string(),
+                            message: format!("invalid include directive: {reason}"),
+                        });
+                    }
+                    rest = after;
+                } else if let Some(blank) = parse(inner) {
                     if let Some(default) = blank.default {
                         match defaults.get(&blank.name) {
                             Some(previous) if previous != &default => {
@@ -266,6 +674,24 @@ impl Blanks {
             list: Vec::new(),
             index: HashMap::new(),
         };
+        blanks.scan_slice(prompt);
+        blanks
+    }
+
+    fn scan_segments(segments: &[ResolvedSegment]) -> Self {
+        let mut blanks = Self {
+            list: Vec::new(),
+            index: HashMap::new(),
+        };
+        for segment in segments {
+            if let ResolvedSegment::Template(prompt) = segment {
+                blanks.scan_slice(prompt);
+            }
+        }
+        blanks
+    }
+
+    fn scan_slice(&mut self, prompt: &str) {
         let mut rest = prompt;
         while let Some(index) = rest.find(['\\', '{']) {
             rest = &rest[index..];
@@ -282,7 +708,7 @@ impl Blanks {
             match braces(rest) {
                 Some((inner, after)) => match parse(inner) {
                     Some(blank) => {
-                        blanks.merge(blank);
+                        self.merge(blank);
                         rest = after;
                     }
                     None => rest = &rest[2..],
@@ -290,7 +716,6 @@ impl Blanks {
                 None => rest = &rest[1..],
             }
         }
-        blanks
     }
 
     fn merge(&mut self, blank: Placeholder) {
@@ -904,5 +1329,211 @@ mod tests {
         assert!(issues[3].message.contains("invalid named parameter"));
         assert!(issues[4].message.contains("invalid named parameter"));
         assert!(issues[5].message.contains("conflicting defaults"));
+    }
+
+    #[test]
+    fn includes_extracts_unique_direct_targets_and_respects_escaping() {
+        let prompt = r"Header: {{> header}} then {{>body}} again {{> header }} escaped \{{> ignored}} double \\{{> active}} invalid {{> ../bad}}.";
+        assert_eq!(includes(prompt), vec!["header", "body", "active"]);
+
+        let issues = validate_template("Valid {{> ok}} invalid {{> }} and {{> ../escape}}.");
+        assert_eq!(issues.len(), 2);
+        assert!(issues[0].message.contains("invalid include directive"));
+        assert!(issues[1].message.contains("invalid include directive"));
+    }
+
+    #[test]
+    fn resolves_nested_diamond_and_repeated_includes_with_shared_variables() {
+        let library = HashMap::from([
+            ("common", "Rule: check {{FOCUS=security}}."),
+            ("left", "[L {{> common}} {{FILE}}]"),
+            ("right", "[R {{> common}} {{FOCUS}}]"),
+            ("root", "{{> left}} + {{> right}} + {{> common}} ($1)"),
+        ]);
+
+        let loader = |name: &str| {
+            library
+                .get(name)
+                .map(|text| (*text).to_string())
+                .ok_or_else(|| format!("prompt '{name}' was not found"))
+        };
+
+        let resolved =
+            resolve_includes(Some("root"), library["root"], MAX_INCLUDE_DEPTH, loader).unwrap();
+        assert_eq!(
+            resolved,
+            "[L Rule: check {{FOCUS=security}}. {{FILE}}] + [R Rule: check {{FOCUS=security}}. {{FOCUS}}] + Rule: check {{FOCUS=security}}. ($1)"
+        );
+
+        let expanded = expand_with_includes(
+            Some("root"),
+            library["root"],
+            "alpha FILE=src/lib.rs",
+            &HashMap::new(),
+            MAX_INCLUDE_DEPTH,
+            loader,
+        )
+        .unwrap();
+        assert_eq!(
+            expanded.text,
+            "[L Rule: check security. src/lib.rs] + [R Rule: check security. security] + Rule: check security. (alpha)"
+        );
+        assert!(expanded.unresolved.is_empty());
+
+        // Single-pass safety: argument values containing `{{> ...}}` must never expand as includes.
+        let injected = expand_with_includes(
+            Some("root"),
+            "File: {{FILE}} Alt: {{ALT}}",
+            r#"FILE="{{> common}}" ALT={{>common}}"#,
+            &HashMap::new(),
+            MAX_INCLUDE_DEPTH,
+            loader,
+        )
+        .unwrap();
+        assert_eq!(injected.text, "File: {{> common}} Alt: {{>common}}");
+    }
+
+    #[test]
+    fn include_escaping_handles_odd_and_even_backslash_runs() {
+        let library = HashMap::from([("plain", "hello"), ("var", "{{TARGET=world}}")]);
+        let loader = |name: &str| {
+            library
+                .get(name)
+                .map(|text| (*text).to_string())
+                .ok_or_else(|| format!("prompt '{name}' was not found"))
+        };
+
+        let prompt = r"\{{> plain}} \\{{> plain}} \\\{{> plain}} \\{{> var}}";
+        let expanded = expand_with_includes(
+            Some("root"),
+            prompt,
+            "",
+            &HashMap::new(),
+            MAX_INCLUDE_DEPTH,
+            loader,
+        )
+        .unwrap();
+        assert_eq!(expanded.text, r"{{> plain}} \hello \{{> plain}} \world");
+    }
+
+    #[test]
+    fn detects_self_and_multi_hop_include_cycles_deterministically() {
+        let library = HashMap::from([
+            ("self_loop", "Start {{> self_loop}}"),
+            ("a", "A -> {{> b}}"),
+            ("b", "B -> {{> c}}"),
+            ("c", "C -> {{> a}}"),
+        ]);
+        let loader = |name: &str| {
+            library
+                .get(name)
+                .map(|text| (*text).to_string())
+                .ok_or_else(|| format!("prompt '{name}' was not found"))
+        };
+
+        let self_err = resolve_includes(
+            Some("self_loop"),
+            library["self_loop"],
+            MAX_INCLUDE_DEPTH,
+            loader,
+        )
+        .unwrap_err();
+        assert_eq!(
+            self_err,
+            IncludeError::Cycle {
+                chain: vec!["self_loop".into(), "self_loop".into()]
+            }
+        );
+        assert_eq!(
+            self_err.to_string(),
+            "include cycle detected: self_loop -> self_loop"
+        );
+
+        let cycle_err =
+            resolve_includes(Some("a"), library["a"], MAX_INCLUDE_DEPTH, loader).unwrap_err();
+        assert_eq!(
+            cycle_err,
+            IncludeError::Cycle {
+                chain: vec!["a".into(), "b".into(), "c".into(), "a".into()]
+            }
+        );
+        assert_eq!(
+            cycle_err.to_string(),
+            "include cycle detected: a -> b -> c -> a"
+        );
+    }
+
+    #[test]
+    fn enforces_bounded_include_recursion_depth_and_size_limit() {
+        let mut chain = HashMap::new();
+        for idx in 0..=MAX_INCLUDE_DEPTH + 1 {
+            let body = if idx <= MAX_INCLUDE_DEPTH {
+                format!("L{idx}({{{{> n{}}}}})", idx + 1)
+            } else {
+                "LEAF".to_string()
+            };
+            chain.insert(format!("n{idx}"), body);
+        }
+
+        let loader = |name: &str| {
+            chain
+                .get(name)
+                .cloned()
+                .ok_or_else(|| format!("prompt '{name}' was not found"))
+        };
+
+        // Starting from n1 hits depth == MAX_INCLUDE_DEPTH (n1 -> ... -> n9) and succeeds.
+        let ok = resolve_includes(Some("n1"), &chain["n1"], MAX_INCLUDE_DEPTH, loader).unwrap();
+        assert!(ok.contains("LEAF"));
+
+        // Starting from n0 needs MAX_INCLUDE_DEPTH + 1 hops and fails deterministically.
+        let err =
+            resolve_includes(Some("n0"), &chain["n0"], MAX_INCLUDE_DEPTH, loader).unwrap_err();
+        match err {
+            IncludeError::MaxDepthExceeded {
+                name,
+                max_depth,
+                chain: trace,
+            } => {
+                assert_eq!(name, format!("n{}", MAX_INCLUDE_DEPTH + 1));
+                assert_eq!(max_depth, MAX_INCLUDE_DEPTH);
+                assert_eq!(trace.len(), MAX_INCLUDE_DEPTH + 2);
+            }
+            other => panic!("expected MaxDepthExceeded, got {other:?}"),
+        }
+
+        // Exponential DAG blowup hits MAX_INCLUDED_BYTES guard rather than exhausting memory.
+        let mut bomb = HashMap::new();
+        bomb.insert("leaf".to_string(), "x".repeat(4096));
+        for level in 0..8 {
+            let child = if level == 0 {
+                "leaf".to_string()
+            } else {
+                format!("b{}", level - 1)
+            };
+            bomb.insert(
+                format!("b{level}"),
+                format!("{{{{> {child}}}}}{{{{> {child}}}}}{{{{> {child}}}}}"),
+            );
+        }
+        let bomb_err = resolve_includes(Some("b7"), &bomb["b7"], MAX_INCLUDE_DEPTH, |name| {
+            bomb.get(name).cloned().ok_or_else(|| "missing".into())
+        })
+        .unwrap_err();
+        assert_eq!(
+            bomb_err,
+            IncludeError::SizeLimitExceeded {
+                max_bytes: MAX_INCLUDED_BYTES
+            }
+        );
+
+        // Missing or invalid include targets fail cleanly.
+        let missing =
+            resolve_includes(Some("root"), "{{> missing}}", MAX_INCLUDE_DEPTH, loader).unwrap_err();
+        assert!(matches!(missing, IncludeError::LoadFailed { .. }));
+
+        let invalid = resolve_includes(Some("root"), "{{> ../secret}}", MAX_INCLUDE_DEPTH, loader)
+            .unwrap_err();
+        assert!(matches!(invalid, IncludeError::InvalidName { .. }));
     }
 }
