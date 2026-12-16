@@ -1,14 +1,18 @@
 use crate::bundle::{ConflictMode, export_bundle, import_bundle};
 use crate::completions::{self, Shell};
 use crate::diff::{self, DiffOp};
+use crate::fmt;
+use crate::graph;
 use crate::inspect;
 use crate::lint::{self, LintSeverity};
 use crate::mcp;
 use crate::search::{self, SearchOptions};
+use crate::stats;
 use crate::store::{self, PromptMetadata, PromptStore};
 use crate::template::{self, IncludeError, VarSource};
+use crate::validate::{self, ParamType, ValidateOptions, ValidationSeverity};
 use serde_json::{Value, json};
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::env;
 use std::fs;
 use std::io::Cursor;
@@ -1312,6 +1316,643 @@ fn fuzz_backup_pruning_state_machine_invariants() {
                     assert_eq!(&store.0.get(active_name).unwrap(), expected_body);
                 }
             }
+        }
+    }
+}
+
+#[test]
+fn fuzz_include_graph_cycles_diamonds_and_reverse_dependents() {
+    let mut rng = Rng::new(0x68A9_F001_2026_0001);
+
+    // Part 1: Deterministic multi-layer diamond DAGs must never falsely report cycles
+    // and must always yield a valid dependency-first topological order.
+    for layers in 2..=6 {
+        let store = FuzzStore::new();
+        store.0.set("sink", "Sink node.").unwrap();
+        let mut prev_layer = vec!["sink".to_string()];
+        for layer in 0..layers {
+            let left = format!("l{layer}-a");
+            let right = format!("l{layer}-b");
+            let body: String = prev_layer
+                .iter()
+                .map(|target| format!("{{{{> {target}}}}}"))
+                .collect::<Vec<_>>()
+                .join(" ");
+            store
+                .0
+                .set(&left, &format!("Left {layer}: {body}"))
+                .unwrap();
+            store
+                .0
+                .set(&right, &format!("Right {layer}: {body}"))
+                .unwrap();
+            prev_layer = vec![left, right];
+        }
+        let root_body: String = prev_layer
+            .iter()
+            .map(|target| format!("{{{{> {target}}}}}"))
+            .collect::<Vec<_>>()
+            .join(" ");
+        store.0.set("root", &format!("Root: {root_body}")).unwrap();
+
+        let report = graph::analyze_graph(&store.0, None).unwrap();
+        assert!(!report.has_cycles, "diamond DAG falsely reported a cycle");
+        assert!(report.cycles.is_empty());
+        assert_eq!(report.unreferenced, vec!["root".to_string()]);
+        assert_eq!(report.topological_order.len(), report.nodes.len());
+
+        let pos: HashMap<&str, usize> = report
+            .topological_order
+            .iter()
+            .enumerate()
+            .map(|(idx, n)| (n.as_str(), idx))
+            .collect();
+        for edge in &report.edges {
+            assert!(!edge.missing);
+            assert!(
+                pos[edge.to.as_str()] < pos[edge.from.as_str()],
+                "topological violation: {} -> {}",
+                edge.from,
+                edge.to
+            );
+        }
+
+        let stats_report = stats::collect_stats(&store.0).unwrap();
+        assert_eq!(stats_report.max_include_depth, layers + 1);
+        assert!(!stats_report.has_include_cycles);
+    }
+
+    // Part 2: Randomized directed graphs (DAGs, self-loops, multi-hop cycles, missing targets).
+    let node_pool = ["n0", "n1", "n2", "n3", "n4", "n5", "n6", "n7"];
+    let missing_pool = ["ghost-a", "ghost-b"];
+
+    for trial in 0..60 {
+        let store = FuzzStore::new();
+        let node_count = 2 + rng.range(node_pool.len() - 1);
+        let active_nodes = &node_pool[..node_count];
+        let allow_cycles = trial % 2 == 1;
+
+        let mut oracle_edges: BTreeSet<(String, String, bool)> = BTreeSet::new();
+        for (i, &from) in active_nodes.iter().enumerate() {
+            let mut parts = vec![format!("Prompt {from}")];
+            for (j, &to) in active_nodes.iter().enumerate() {
+                if !allow_cycles && j >= i {
+                    continue;
+                }
+                if rng.range(10) < 3 {
+                    parts.push(format!("{{{{> {to}}}}}"));
+                    oracle_edges.insert((from.to_string(), to.to_string(), false));
+                }
+            }
+            if rng.range(5) == 0 {
+                let ghost = *rng.pick(&missing_pool);
+                parts.push(format!("{{{{> {ghost}}}}}"));
+                oracle_edges.insert((from.to_string(), ghost.to_string(), true));
+            }
+            // Add escaped include that must never appear as an edge.
+            if rng.range(3) == 0 {
+                parts.push(r"\{{> escaped-ghost}}".to_string());
+            }
+            store.0.set(from, &parts.join(" ")).unwrap();
+        }
+
+        let first = graph::analyze_graph(&store.0, None).unwrap();
+        let second = graph::analyze_graph(&store.0, None).unwrap();
+        assert_eq!(first, second, "graph analysis must be deterministic");
+
+        // Exact edge set parity.
+        let reported_edges: BTreeSet<(String, String, bool)> = first
+            .edges
+            .iter()
+            .map(|e| (e.from.clone(), e.to.clone(), e.missing))
+            .collect();
+        assert_eq!(reported_edges, oracle_edges);
+
+        // Reverse-dependent symmetry and unreferenced exactness.
+        for &node in active_nodes {
+            let expected_callers: Vec<String> = oracle_edges
+                .iter()
+                .filter(|(_, to, missing)| !missing && to == node)
+                .map(|(from, _, _)| from.clone())
+                .collect();
+            assert_eq!(
+                first
+                    .reverse_dependents
+                    .get(node)
+                    .cloned()
+                    .unwrap_or_default(),
+                expected_callers
+            );
+            assert_eq!(
+                first.unreferenced.iter().any(|u| u == node),
+                expected_callers.is_empty()
+            );
+        }
+
+        // Cycle soundness and topological order soundness.
+        if first.has_cycles {
+            assert!(!first.cycles.is_empty());
+            assert!(first.topological_order.is_empty());
+            for cycle in &first.cycles {
+                assert!(cycle.len() >= 2);
+                assert_eq!(cycle.first(), cycle.last());
+                let min_node = cycle.iter().min().unwrap();
+                assert_eq!(
+                    cycle.first().unwrap(),
+                    min_node,
+                    "cycle not canonicalized to minimum node: {cycle:?}"
+                );
+                let interior: HashSet<&String> = cycle[..cycle.len() - 1].iter().collect();
+                assert_eq!(
+                    interior.len(),
+                    cycle.len() - 1,
+                    "cycle is not elementary: {cycle:?}"
+                );
+                for pair in cycle.windows(2) {
+                    assert!(
+                        oracle_edges.contains(&(pair[0].clone(), pair[1].clone(), false)),
+                        "cycle edge {} -> {} missing from graph",
+                        pair[0],
+                        pair[1]
+                    );
+                }
+            }
+        } else {
+            assert!(first.cycles.is_empty());
+            assert_eq!(first.topological_order.len(), active_nodes.len());
+            let pos: HashMap<&str, usize> = first
+                .topological_order
+                .iter()
+                .enumerate()
+                .map(|(idx, n)| (n.as_str(), idx))
+                .collect();
+            for (from, to, missing) in &oracle_edges {
+                if !missing {
+                    assert!(pos[to.as_str()] < pos[from.as_str()]);
+                }
+            }
+        }
+
+        // Focused query agrees with full-store reverse dependents.
+        let focus = *rng.pick(active_nodes);
+        let focused = graph::analyze_graph(&store.0, Some(focus)).unwrap();
+        assert_eq!(focused.focus.as_deref(), Some(focus));
+        assert_eq!(
+            focused.reverse_dependents.get(focus),
+            first.reverse_dependents.get(focus)
+        );
+        assert!(focused.transitive_dependents.is_some());
+    }
+}
+
+#[test]
+fn fuzz_fmt_idempotence_and_body_semantics_invariants() {
+    let mut rng = Rng::new(0xF007_1DE0_9988_7766);
+
+    let tag_pool = [
+        "Rust",
+        "rust",
+        "SECURITY",
+        "security",
+        "ops/prod",
+        "code_review",
+        "alpha-1",
+        "beta",
+        "zeta",
+    ];
+    let desc_pool = [
+        "Simple description",
+        "Strict: review #1",
+        "  Leading and trailing spaces  ",
+        "- dash prefixed",
+        "[bracketed] note",
+        "Unicode café 🦀",
+        "",
+    ];
+    let body_lines_pool = [
+        "Review {{FILE}} carefully.",
+        "  - indented {{FOCUS=security}} item",
+        "\t\ttabbed code {{env|staging}}",
+        r"Escaped \{{FILE}} and \\{{> shared}}",
+        "Include {{> base-rules}} here.",
+        "---",
+        "Positional $1 and $ARGUMENTS",
+        "Unicode Ω 漢字 🦀 line",
+        "",
+    ];
+    let line_endings = ["\n", "\r\n", "\r"];
+    let trailing_ws = ["", " ", "   ", "\t", " \t "];
+
+    for _ in 0..220 {
+        let eol = *rng.pick(&line_endings);
+        let mut raw = String::new();
+
+        let header_kind = rng.range(6);
+        let mut expected_tags: Vec<String> = Vec::new();
+        let mut expected_desc: Option<String> = None;
+
+        match header_kind {
+            0..=3 => {
+                // Expander frontmatter in varied key order and tag formatting styles.
+                raw.push_str("---");
+                raw.push_str(eol);
+                let tags_first = rng.range(2) == 0;
+                let tag_count = rng.range(5);
+                let mut chosen_tags: Vec<&str> = Vec::new();
+                for _ in 0..tag_count {
+                    chosen_tags.push(*rng.pick(&tag_pool));
+                }
+                let desc = *rng.pick(&desc_pool);
+                if !desc.trim().is_empty() {
+                    expected_desc = Some(desc.trim().to_string());
+                }
+                for &t in &chosen_tags {
+                    expected_tags.push(store::normalize_tag(t).unwrap());
+                }
+                expected_tags.sort();
+                expected_tags.dedup();
+
+                let write_tags = |out: &mut String, style: usize| {
+                    if chosen_tags.is_empty() {
+                        out.push_str("tags: []");
+                        out.push_str(eol);
+                        return;
+                    }
+                    match style {
+                        0 => {
+                            out.push_str("tags: [");
+                            out.push_str(&chosen_tags.join(", "));
+                            out.push(']');
+                            out.push_str(eol);
+                        }
+                        1 => {
+                            out.push_str("tags:");
+                            out.push_str(eol);
+                            for t in &chosen_tags {
+                                out.push_str("  - ");
+                                out.push_str(t);
+                                out.push_str(eol);
+                            }
+                        }
+                        _ => {
+                            out.push_str("tags: ");
+                            out.push_str(&chosen_tags.join(", "));
+                            out.push_str(eol);
+                        }
+                    }
+                };
+                let write_desc = |out: &mut String| {
+                    out.push_str("description: ");
+                    out.push_str(&serde_json::to_string(desc).unwrap());
+                    out.push_str(eol);
+                };
+
+                let tag_style = rng.range(3);
+                if tags_first {
+                    write_tags(&mut raw, tag_style);
+                    if rng.range(2) == 0 {
+                        write_desc(&mut raw);
+                    } else {
+                        expected_desc = None;
+                    }
+                } else {
+                    write_desc(&mut raw);
+                    if rng.range(2) == 0 {
+                        write_tags(&mut raw, tag_style);
+                    } else {
+                        expected_tags.clear();
+                    }
+                }
+                raw.push_str("---");
+                raw.push_str(eol);
+            }
+            4 => {
+                // Non-Expander horizontal rule or unknown frontmatter key.
+                raw.push_str("---");
+                raw.push_str(eol);
+                raw.push_str("author: someone");
+                raw.push_str(eol);
+                raw.push_str("---");
+                raw.push_str(eol);
+            }
+            _ => {
+                // Plain Markdown with optional leading blank lines.
+                for _ in 0..rng.range(3) {
+                    raw.push_str(rng.pick(&trailing_ws));
+                    raw.push_str(eol);
+                }
+            }
+        }
+
+        // Body lines (guarantee at least one non-empty line).
+        let line_count = 1 + rng.range(6);
+        let mut has_non_empty = false;
+        for _ in 0..line_count {
+            let line = *rng.pick(&body_lines_pool);
+            if !line.trim().is_empty() {
+                has_non_empty = true;
+            }
+            raw.push_str(line);
+            raw.push_str(rng.pick(&trailing_ws));
+            raw.push_str(eol);
+        }
+        if !has_non_empty {
+            raw.push_str("Anchor {{TARGET}}");
+            raw.push_str(rng.pick(&trailing_ws));
+            raw.push_str(eol);
+        }
+
+        let once = fmt::canonicalize_prompt(&raw).unwrap_or_else(|err| {
+            panic!("canonicalize_prompt failed on valid prompt:\n{raw:?}\nerr: {err}")
+        });
+        let twice = fmt::canonicalize_prompt(&once).unwrap();
+
+        // Strict idempotence: fmt(fmt(x)) == fmt(x).
+        assert_eq!(once, twice, "formatter not idempotent on:\n{raw:?}");
+
+        // Canonical line endings and whitespace invariants.
+        assert!(!once.contains('\r'), "CR remained in formatted output");
+        assert!(once.ends_with('\n'), "missing trailing LF");
+        assert!(
+            !once.ends_with("\n\n"),
+            "extra trailing blank line in output"
+        );
+        for line in once.lines() {
+            assert!(
+                !line.ends_with(' ') && !line.ends_with('\t'),
+                "trailing whitespace remained on line: {line:?}"
+            );
+        }
+
+        // Semantic preservation: placeholders, includes, and metadata survive intact.
+        let before_doc = store::parse_document(&raw);
+        let after_doc = store::parse_document(&once);
+        if header_kind <= 3 {
+            assert_eq!(after_doc.metadata.tags, expected_tags);
+            assert_eq!(after_doc.metadata.description, expected_desc);
+            assert_eq!(
+                template::placeholders(&after_doc.body),
+                template::placeholders(&before_doc.body)
+            );
+            assert_eq!(
+                template::includes(&after_doc.body),
+                template::includes(&before_doc.body)
+            );
+        }
+    }
+
+    // Verify store-level --check zero-write and idempotent formatting roundtrip.
+    let store = FuzzStore::new();
+    store
+        .0
+        .set(
+            "dirty",
+            "---\r\ntags: [B, a, b]\r\ndescription: Demo\r\n---\r\nLine 1  \r\n\r\n",
+        )
+        .unwrap();
+    let raw_before = store.0.get("dirty").unwrap();
+    let check1 = fmt::format_store(&store.0, None, true).unwrap();
+    assert!(!check1.all_formatted);
+    assert_eq!(store.0.get("dirty").unwrap(), raw_before);
+
+    let applied = fmt::format_store(&store.0, None, false).unwrap();
+    assert_eq!(applied.changed_count, 1);
+    let check2 = fmt::format_store(&store.0, None, true).unwrap();
+    assert!(check2.all_formatted);
+    assert_eq!(check2.changed_count, 0);
+}
+
+#[test]
+fn fuzz_validate_argument_edge_cases_and_type_constraints() {
+    let mut rng = Rng::new(0xFA11_DA7E_4242_1337);
+
+    let type_specs = [
+        "string",
+        "non_empty",
+        "int",
+        "uint",
+        "positive_int",
+        "float",
+        "bool",
+        "json",
+        "url",
+        "enum(dev,staging,prod)",
+    ];
+    let sample_values = [
+        "",
+        "   ",
+        "0",
+        "-42",
+        "7",
+        "3.14",
+        "NaN",
+        "true",
+        "FALSE",
+        "yes",
+        "maybe",
+        "dev",
+        "prod",
+        "qa",
+        "https://example.com/path",
+        "http://localhost:8080",
+        "ftp://invalid",
+        "{\"k\":1}",
+        "{broken",
+        "hello world",
+        "🦀",
+    ];
+
+    // Part 1: Verify ParamType::parse and Display roundtrip determinism.
+    for spec in type_specs {
+        let parsed = ParamType::parse(spec).unwrap();
+        let reparsed = ParamType::parse(&parsed.to_string()).unwrap();
+        assert_eq!(parsed, reparsed);
+    }
+
+    // Part 2: Randomized prompt templates, arguments, named maps, and explicit types.
+    for trial in 0..120 {
+        let store = FuzzStore::new();
+        let has_missing_include = rng.range(5) == 0;
+        let has_valid_include = rng.range(3) == 0;
+        if has_valid_include {
+            store.0.set("inc-frag", "Frag {{INC_REQ}}").unwrap();
+        }
+
+        let mut body = String::from(
+            "Task {{REQ_A}} {{OPT_B?}} {{DEF_C=dev: enum(dev,staging,prod)}} {{lower_var}}",
+        );
+        if rng.range(2) == 0 {
+            body.push_str(" pos=$1");
+        }
+        if rng.range(3) == 0 {
+            body.push_str(" all=$ARGUMENTS");
+        }
+        if has_valid_include {
+            body.push_str(" {{> inc-frag}}");
+        }
+        if has_missing_include {
+            body.push_str(" {{> missing-target}}");
+        }
+        store.0.set("target", &body).unwrap();
+
+        let mut arg_tokens: Vec<String> = Vec::new();
+        let mut named: HashMap<String, String> = HashMap::new();
+        let mut types: BTreeMap<String, String> = BTreeMap::new();
+
+        if rng.range(3) != 0 {
+            arg_tokens.push("pos_val".to_string());
+        }
+        if rng.range(3) == 0 {
+            arg_tokens.push("extra_pos".to_string());
+        }
+        if rng.range(3) != 0 {
+            let v = *rng.pick(&sample_values);
+            named.insert("REQ_A".to_string(), v.to_string());
+        }
+        if has_valid_include && rng.range(2) == 0 {
+            named.insert(
+                "INC_REQ".to_string(),
+                (*rng.pick(&sample_values)).to_string(),
+            );
+        }
+        if rng.range(2) == 0 {
+            named.insert("OPT_B".to_string(), (*rng.pick(&sample_values)).to_string());
+        }
+        if rng.range(2) == 0 {
+            named.insert("DEF_C".to_string(), (*rng.pick(&sample_values)).to_string());
+        }
+        if rng.range(2) == 0 {
+            named.insert("lower_var".to_string(), "ok".to_string());
+        }
+        if rng.range(3) == 0 {
+            named.insert("UNKNOWN_EXTRA".to_string(), "123".to_string());
+        }
+        if rng.range(2) == 0 {
+            let chosen_spec = *rng.pick(&type_specs);
+            types.insert("REQ_A".to_string(), chosen_spec.to_string());
+        }
+
+        let arguments = arg_tokens.join(" ");
+        let strict = trial % 2 == 1;
+        let opts = ValidateOptions {
+            name: "target",
+            arguments: &arguments,
+            named: &named,
+            types: &types,
+            strict,
+        };
+
+        let first = validate::validate_prompt(&store.0, &opts).unwrap();
+        let second = validate::validate_prompt(&store.0, &opts).unwrap();
+        assert_eq!(first, second, "validate_prompt must be deterministic");
+
+        // Exact severity count and validity invariants.
+        let err_count = first
+            .issues
+            .iter()
+            .filter(|i| i.severity == ValidationSeverity::Error)
+            .count();
+        let warn_count = first
+            .issues
+            .iter()
+            .filter(|i| i.severity == ValidationSeverity::Warning)
+            .count();
+        assert_eq!(first.errors, err_count);
+        assert_eq!(first.warnings, warn_count);
+        assert_eq!(first.valid, err_count == 0 && (!strict || warn_count == 0));
+
+        // Missing include invariant.
+        assert_eq!(
+            first.missing_includes.iter().any(|m| m == "missing-target"),
+            has_missing_include
+        );
+        if has_missing_include {
+            assert!(!first.valid);
+            assert!(first.dry_run_rendered.is_none());
+        } else {
+            let expanded = store.0.expand_prompt("target", &arguments, &named).unwrap();
+            assert_eq!(
+                first.dry_run_rendered.as_deref(),
+                Some(expanded.text.as_str())
+            );
+        }
+
+        // Unused argument invariant for UNKNOWN_EXTRA.
+        assert_eq!(
+            first.unused_arguments.iter().any(|u| u == "UNKNOWN_EXTRA"),
+            named.contains_key("UNKNOWN_EXTRA")
+        );
+    }
+}
+
+#[test]
+fn fuzz_stats_offline_metrics_and_determinism() {
+    let mut rng = Rng::new(0x57A7_5000_ABCD_EF01);
+    let tags = ["rust", "security", "ops", "cli", "mcp"];
+
+    for trial in 0..30 {
+        let store = FuzzStore::new();
+        let count = 1 + rng.range(7);
+        let names: Vec<String> = (0..count).map(|i| format!("p{i}")).collect();
+
+        for (i, name) in names.iter().enumerate() {
+            let mut prompt_tags = Vec::new();
+            for &tag in &tags {
+                if rng.range(3) == 0 {
+                    prompt_tags.push(tag.to_string());
+                }
+            }
+            let meta = PromptMetadata {
+                tags: prompt_tags,
+                description: (rng.range(2) == 0).then(|| format!("Desc for {name}")),
+            };
+            let mut body = format!("Prompt {name} {{{{REQ_{i}}}}} {{{{DEF_{i}=ok}}}}");
+            if i > 0 && rng.range(2) == 0 {
+                let target = &names[rng.range(i)];
+                body.push_str(&format!(" {{{{> {target}}}}}"));
+            }
+            // Occasionally introduce a cycle on odd trials.
+            if trial % 2 == 1 && i + 1 < count && rng.range(4) == 0 {
+                let next = &names[i + 1];
+                body.push_str(&format!(" {{{{> {next}}}}}"));
+            }
+            let writes = 1 + rng.range(3);
+            for w in 0..writes {
+                store
+                    .0
+                    .set_with_metadata(name, &format!("{body} v{w}"), &meta, None)
+                    .unwrap();
+            }
+        }
+
+        if trial % 3 == 0 {
+            fs::write(store.0.root().join("corrupt.md"), [0xff, 0xfe]).unwrap();
+        }
+
+        let first = stats::collect_stats(&store.0).unwrap();
+        let second = stats::collect_stats(&store.0).unwrap();
+        assert_eq!(first, second, "stats must be deterministic and read-only");
+        assert_eq!(
+            first.readable_prompt_count + first.unreadable_prompt_count,
+            first.prompt_count
+        );
+        assert_eq!(
+            first.backups.history_revision_count + first.backups.legacy_backup_count,
+            first.backups.total_backup_files
+        );
+        assert_eq!(
+            first.backups.history_bytes + first.backups.legacy_backup_bytes,
+            first.backups.total_backup_bytes
+        );
+
+        // Tag frequencies must be strictly ordered by count DESC, tag ASC.
+        for pair in first.tag_frequencies.windows(2) {
+            assert!(
+                pair[0].count > pair[1].count
+                    || (pair[0].count == pair[1].count && pair[0].tag < pair[1].tag),
+                "tag_frequencies not canonically sorted: {:?}",
+                first.tag_frequencies
+            );
         }
     }
 }
