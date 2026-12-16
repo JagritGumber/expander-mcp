@@ -4,6 +4,7 @@ mod diff;
 mod doctor;
 #[cfg(test)]
 mod fuzz_tests;
+mod graph;
 mod inspect;
 mod lint;
 mod mcp;
@@ -51,6 +52,7 @@ fn run() -> Result<(), String> {
         "render" => cli_render(&rest),
         "show" => cli_show(&rest),
         "inspect" => cli_inspect(&rest),
+        "graph" => cli_graph(&rest),
         "lint" => cli_lint(&rest),
         "search" => cli_search(&rest),
         "list" | "ls" => cli_list(&rest),
@@ -386,6 +388,38 @@ fn cli_inspect(args: &[String]) -> Result<(), String> {
         );
     } else {
         print!("{}", inspect::format_human(&report));
+    }
+    Ok(())
+}
+
+fn cli_graph(args: &[String]) -> Result<(), String> {
+    let mut name: Option<&str> = None;
+    let mut as_json = false;
+    for arg in args {
+        match arg.as_str() {
+            "--json" => as_json = true,
+            value if value.starts_with('-') => {
+                return Err(format!("unknown argument '{value}' for graph"));
+            }
+            value => {
+                if name.is_some() {
+                    return Err("usage: expander-mcp graph [<name>] [--json]".into());
+                }
+                name = Some(value);
+            }
+        }
+    }
+
+    let store = PromptStore::from_environment()?;
+    let report = graph::analyze_graph(&store, name)?;
+    if as_json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&report)
+                .map_err(|error| format!("could not encode graph report: {error}"))?
+        );
+    } else {
+        print!("{}", graph::format_human(&report));
     }
     Ok(())
 }
@@ -1238,6 +1272,7 @@ fn print_help() {
            expander-mcp render <name> [opts]  Render a prompt with optional --trace explain mode\n\
            expander-mcp show <name>           Print a prompt's template, tags, and blanks\n\
            expander-mcp inspect <name>        Inspect template variables, includes, and history\n\
+           expander-mcp graph [name] [--json] Analyze include graph, cycles, and reverse dependents\n\
            expander-mcp lint [name] [opts]    Lint prompts for include, placeholder, and tag issues\n\
            expander-mcp search <query> [opts] Rank prompts by name, prefix, tag, and body matches\n\
            expander-mcp list [options]        List, filter, or paginate saved prompts\n\

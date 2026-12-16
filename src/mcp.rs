@@ -1,4 +1,5 @@
 use crate::diff;
+use crate::graph;
 use crate::inspect;
 use crate::lint;
 use crate::search::{self, SearchOptions};
@@ -281,6 +282,14 @@ fn tools() -> Vec<Value> {
                 "limit":{"type":"integer","minimum":1,"description":"Optional maximum number of ranked results to return"}
             },"required":["query"],"additionalProperties":false}
         }),
+        json!({
+            "name":"prompt_graph",
+            "title":"Prompt include graph",
+            "description":"Analyze prompt include dependencies across one saved prompt or the entire library, returning edges, topological order, reverse dependents, cycle paths, and unreferenced prompts.",
+            "inputSchema":{"type":"object","properties":{
+                "name":{"type":"string","description":"Optional saved prompt name to focus on; omit to analyze all saved prompts"}
+            },"additionalProperties":false}
+        }),
     ]
 }
 
@@ -527,6 +536,13 @@ fn execute_tool(store: &PromptStore, params: &Value) -> Result<(Value, Option<St
             )?;
             let value = serde_json::to_value(&report)
                 .map_err(|error| format!("could not encode search report: {error}"))?;
+            Ok((value, None))
+        }
+        "prompt_graph" => {
+            let prompt_name = optional_non_empty_string(&arguments, "name")?;
+            let report = graph::analyze_graph(store, prompt_name)?;
+            let value = serde_json::to_value(&report)
+                .map_err(|error| format!("could not encode graph report: {error}"))?;
             Ok((value, None))
         }
         _ => Err(format!("unknown tool '{name}'")),
@@ -1194,7 +1210,7 @@ mod tests {
         assert_eq!(lines[2]["id"], 2);
         assert_eq!(lines[2]["result"], json!({}));
         assert_eq!(lines[3]["id"], 3);
-        assert_eq!(lines[3]["result"]["tools"].as_array().unwrap().len(), 13);
+        assert_eq!(lines[3]["result"]["tools"].as_array().unwrap().len(), 14);
         assert_eq!(lines[4]["id"], 4);
         assert_eq!(lines[4]["result"]["structuredContent"]["saved"], true);
         assert_eq!(lines[5]["id"], 5);
@@ -1864,5 +1880,53 @@ mod tests {
             json!({"name":"prompt_search","arguments":{"query":"rust","limit":0}}),
         );
         assert_eq!(bad_limit["isError"], true);
+    }
+
+    #[test]
+    fn prompt_graph_tool_analyzes_edges_cycles_and_reverse_dependents() {
+        let store = store();
+        save(&store, "base", "Base rules.");
+        save(&store, "mid", "Mid {{> base}}");
+        save(&store, "top", "Top {{> mid}}");
+        save(&store, "orphan", "No callers.");
+
+        let all = call(
+            &store,
+            "tools/call",
+            json!({"name":"prompt_graph","arguments":{}}),
+        );
+        let sc = &all["structuredContent"];
+        assert_eq!(sc["has_cycles"], false);
+        assert_eq!(
+            sc["topological_order"],
+            json!(["base", "mid", "orphan", "top"])
+        );
+        assert_eq!(sc["reverse_dependents"]["base"], json!(["mid"]));
+        assert_eq!(sc["unreferenced"], json!(["orphan", "top"]));
+
+        let focused = call(
+            &store,
+            "tools/call",
+            json!({"name":"prompt_graph","arguments":{"name":"base"}}),
+        );
+        assert_eq!(focused["structuredContent"]["focus"], "base");
+        assert_eq!(
+            focused["structuredContent"]["transitive_dependents"],
+            json!(["mid", "top"])
+        );
+
+        let missing = call(
+            &store,
+            "tools/call",
+            json!({"name":"prompt_graph","arguments":{"name":"missing"}}),
+        );
+        assert_eq!(missing["isError"], true);
+
+        let empty_name = call(
+            &store,
+            "tools/call",
+            json!({"name":"prompt_graph","arguments":{"name":""}}),
+        );
+        assert_eq!(empty_name["isError"], true);
     }
 }

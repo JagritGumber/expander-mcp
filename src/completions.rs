@@ -185,6 +185,14 @@ const COMMANDS: &[CommandSpec] = &[
         flags: &[FLAG_JSON],
     },
     CommandSpec {
+        name: "graph",
+        aliases: &[],
+        description: "Analyze include dependency graph, cycles, and reverse dependents",
+        completes_prompt_names: true,
+        positional_choices: &[],
+        flags: &[FLAG_JSON],
+    },
+    CommandSpec {
         name: "lint",
         aliases: &[],
         description: "Lint prompts for include, placeholder, tag, and default issues",
