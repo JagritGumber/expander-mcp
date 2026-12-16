@@ -210,6 +210,30 @@ const COMMANDS: &[CommandSpec] = &[
         ],
     },
     CommandSpec {
+        name: "validate",
+        aliases: &[],
+        description: "Dry-run validate prompt parameters, includes, unused args, and type constraints",
+        completes_prompt_names: true,
+        positional_choices: &[],
+        flags: &[
+            FlagSpec {
+                long: "--type",
+                short: None,
+                takes_value: true,
+                description: "Declare a KEY=TYPE constraint (repeatable)",
+                choices: &[],
+            },
+            FlagSpec {
+                long: "--strict",
+                short: None,
+                takes_value: false,
+                description: "Fail on validation warnings as well as errors",
+                choices: &[],
+            },
+            FLAG_JSON,
+        ],
+    },
+    CommandSpec {
         name: "lint",
         aliases: &[],
         description: "Lint prompts for include, placeholder, tag, and default issues",

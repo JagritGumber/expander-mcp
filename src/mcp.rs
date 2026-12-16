@@ -5,8 +5,9 @@ use crate::lint;
 use crate::search::{self, SearchOptions};
 use crate::store::{self, ListQuery, PromptMetadata, PromptStore};
 use crate::template::{self, Placeholder};
+use crate::validate::{self, ValidateOptions};
 use serde_json::{Value, json};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::{self, BufRead, Write};
 
 pub fn serve(store: PromptStore) -> Result<(), String> {
@@ -290,6 +291,18 @@ fn tools() -> Vec<Value> {
                 "name":{"type":"string","description":"Optional saved prompt name to focus on; omit to analyze all saved prompts"}
             },"additionalProperties":false}
         }),
+        json!({
+            "name":"prompt_validate",
+            "title":"Validate prompt arguments",
+            "description":"Dry-run validate a saved prompt's includes, required parameters, unused extra arguments, and type or empty value constraints without modifying storage.",
+            "inputSchema":{"type":"object","properties":{
+                "name":{"type":"string","description":"Saved prompt name"},
+                "arguments":{"type":"string","description":"Optional invocation argument string (positional tokens and KEY=value pairs)"},
+                "values":{"type":"object","additionalProperties":{"type":"string"},"description":"Optional map of named parameter values"},
+                "types":{"type":"object","additionalProperties":{"type":"string"},"description":"Optional map of parameter type constraints (string, non_empty, int, uint, positive_int, float, bool, json, url, enum(a,b))"},
+                "strict":{"type":"boolean","description":"Treat warnings such as unused extra arguments or empty optional values as validation failures (default false)"}
+            },"required":["name"],"additionalProperties":false}
+        }),
     ]
 }
 
@@ -545,6 +558,26 @@ fn execute_tool(store: &PromptStore, params: &Value) -> Result<(Value, Option<St
                 .map_err(|error| format!("could not encode graph report: {error}"))?;
             Ok((value, None))
         }
+        "prompt_validate" => {
+            let prompt_name = required_string(&arguments, "name")?;
+            let raw_args = optional_string(&arguments, "arguments")?.unwrap_or_default();
+            let named = optional_string_map(&arguments, "values")?;
+            let types = optional_string_btreemap(&arguments, "types")?;
+            let strict = optional_bool(&arguments, "strict")?.unwrap_or(false);
+            let report = validate::validate_prompt(
+                store,
+                &ValidateOptions {
+                    name: prompt_name,
+                    arguments: raw_args,
+                    named: &named,
+                    types: &types,
+                    strict,
+                },
+            )?;
+            let value = serde_json::to_value(&report)
+                .map_err(|error| format!("could not encode validation report: {error}"))?;
+            Ok((value, None))
+        }
         _ => Err(format!("unknown tool '{name}'")),
     }
 }
@@ -785,6 +818,48 @@ fn optional_bool(value: &Value, key: &str) -> Result<Option<bool>, String> {
             .as_bool()
             .map(Some)
             .ok_or_else(|| format!("'{key}' must be a boolean")),
+    }
+}
+
+fn optional_string_map(value: &Value, key: &str) -> Result<HashMap<String, String>, String> {
+    match value.get(key) {
+        None | Some(Value::Null) => Ok(HashMap::new()),
+        Some(field) => {
+            let Some(object) = field.as_object() else {
+                return Err(format!(
+                    "'{key}' must be an object mapping strings to strings"
+                ));
+            };
+            let mut out = HashMap::with_capacity(object.len());
+            for (k, v) in object {
+                let Some(text) = v.as_str() else {
+                    return Err(format!("'{key}.{k}' must be a string"));
+                };
+                out.insert(k.clone(), text.to_string());
+            }
+            Ok(out)
+        }
+    }
+}
+
+fn optional_string_btreemap(value: &Value, key: &str) -> Result<BTreeMap<String, String>, String> {
+    match value.get(key) {
+        None | Some(Value::Null) => Ok(BTreeMap::new()),
+        Some(field) => {
+            let Some(object) = field.as_object() else {
+                return Err(format!(
+                    "'{key}' must be an object mapping strings to strings"
+                ));
+            };
+            let mut out = BTreeMap::new();
+            for (k, v) in object {
+                let Some(text) = v.as_str() else {
+                    return Err(format!("'{key}.{k}' must be a string"));
+                };
+                out.insert(k.clone(), text.to_string());
+            }
+            Ok(out)
+        }
     }
 }
 
@@ -1210,7 +1285,7 @@ mod tests {
         assert_eq!(lines[2]["id"], 2);
         assert_eq!(lines[2]["result"], json!({}));
         assert_eq!(lines[3]["id"], 3);
-        assert_eq!(lines[3]["result"]["tools"].as_array().unwrap().len(), 14);
+        assert_eq!(lines[3]["result"]["tools"].as_array().unwrap().len(), 15);
         assert_eq!(lines[4]["id"], 4);
         assert_eq!(lines[4]["result"]["structuredContent"]["saved"], true);
         assert_eq!(lines[5]["id"], 5);
@@ -1928,5 +2003,82 @@ mod tests {
             json!({"name":"prompt_graph","arguments":{"name":""}}),
         );
         assert_eq!(empty_name["isError"], true);
+    }
+
+    #[test]
+    fn prompt_validate_tool_checks_params_types_includes_and_input_shapes() {
+        let store = store();
+        save(&store, "frag", "Retries={{RETRIES: positive_int}}");
+        save(
+            &store,
+            "check",
+            "Target {{FILE}} env={{ENV=staging: enum(dev,staging,prod)}}\n{{> frag}}",
+        );
+
+        let missing = call(
+            &store,
+            "tools/call",
+            json!({"name":"prompt_validate","arguments":{"name":"check"}}),
+        );
+        assert_eq!(missing["structuredContent"]["valid"], false);
+        assert_eq!(
+            missing["structuredContent"]["missing_required"],
+            json!(["FILE", "RETRIES"])
+        );
+
+        let valid = call(
+            &store,
+            "tools/call",
+            json!({
+                "name":"prompt_validate",
+                "arguments":{
+                    "name":"check",
+                    "values":{"FILE":"src/main.rs","RETRIES":"3","ENV":"prod"},
+                    "strict":true
+                }
+            }),
+        );
+        assert_eq!(valid["structuredContent"]["valid"], true);
+        assert_eq!(valid["structuredContent"]["errors"], 0);
+        assert_eq!(valid["structuredContent"]["warnings"], 0);
+
+        let extra_strict = call(
+            &store,
+            "tools/call",
+            json!({
+                "name":"prompt_validate",
+                "arguments":{
+                    "name":"check",
+                    "values":{"FILE":"src/main.rs","RETRIES":"3","UNUSED":"extra"},
+                    "types":{"FILE":"enum(src/lib.rs,src/main.rs)"},
+                    "strict":true
+                }
+            }),
+        );
+        assert_eq!(extra_strict["structuredContent"]["valid"], false);
+        assert_eq!(
+            extra_strict["structuredContent"]["unused_arguments"],
+            json!(["UNUSED"])
+        );
+
+        let bad_value_type = call(
+            &store,
+            "tools/call",
+            json!({
+                "name":"prompt_validate",
+                "arguments":{"name":"check","values":{"RETRIES":3}}
+            }),
+        );
+        assert_eq!(bad_value_type["isError"], true);
+
+        let bad_type_spec = call(
+            &store,
+            "tools/call",
+            json!({
+                "name":"prompt_validate",
+                "arguments":{"name":"check","types":{"FILE":"not_a_type"}}
+            }),
+        );
+        assert_eq!(bad_type_spec["isError"], true);
     }
 }

@@ -13,9 +13,10 @@ mod search;
 mod setup;
 mod store;
 mod template;
+mod validate;
 
 use serde_json::json;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::env;
 use std::fs;
 use std::io::{self, Read};
@@ -55,6 +56,7 @@ fn run() -> Result<(), String> {
         "inspect" => cli_inspect(&rest),
         "graph" => cli_graph(&rest),
         "fmt" => cli_fmt(&rest),
+        "validate" => cli_validate(&rest),
         "lint" => cli_lint(&rest),
         "search" => cli_search(&rest),
         "list" | "ls" => cli_list(&rest),
@@ -462,6 +464,96 @@ fn cli_fmt(args: &[String]) -> Result<(), String> {
         return Err(format!(
             "{} prompt(s) require formatting",
             report.changed_count
+        ));
+    }
+    Ok(())
+}
+
+fn cli_validate(args: &[String]) -> Result<(), String> {
+    let mut name: Option<String> = None;
+    let mut strict = false;
+    let mut as_json = false;
+    let mut types: BTreeMap<String, String> = BTreeMap::new();
+    let mut extra: Vec<String> = Vec::new();
+    let mut passthrough = false;
+
+    let mut index = 0;
+    while index < args.len() {
+        let arg = args[index].as_str();
+        if passthrough {
+            extra.push(arg.to_string());
+            index += 1;
+            continue;
+        }
+        if arg == "--" {
+            passthrough = true;
+            index += 1;
+        } else if arg == "--strict" {
+            strict = true;
+            index += 1;
+        } else if arg == "--json" {
+            as_json = true;
+            index += 1;
+        } else if arg == "--type" {
+            let raw = take_flag_value("--type", args.get(index + 1))?;
+            let (key, spec) = validate::parse_type_flag(raw)?;
+            types.insert(key, spec);
+            index += 2;
+        } else if let Some(raw) = arg.strip_prefix("--type=") {
+            let (key, spec) = validate::parse_type_flag(require_non_empty_value("--type", raw)?)?;
+            types.insert(key, spec);
+            index += 1;
+        } else if arg.starts_with('-') {
+            return Err(format!("unknown argument '{arg}' for validate"));
+        } else if name.is_none() {
+            name = Some(arg.to_string());
+            index += 1;
+        } else {
+            extra.push(arg.to_string());
+            index += 1;
+        }
+    }
+
+    let Some(name) = name else {
+        return Err(
+            "usage: expander-mcp validate <name> [--type <KEY=TYPE> ...] [--strict] [--json] [--] [arguments...]"
+                .into(),
+        );
+    };
+
+    let store = PromptStore::from_environment()?;
+    let (arguments, named) = extract_shell_named_args(&extra);
+    let report = validate::validate_prompt(
+        &store,
+        &validate::ValidateOptions {
+            name: &name,
+            arguments: &arguments,
+            named: &named,
+            types: &types,
+            strict,
+        },
+    )?;
+
+    if as_json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&report)
+                .map_err(|error| format!("could not encode validate report: {error}"))?
+        );
+    } else {
+        print!("{}", validate::format_human(&report));
+    }
+
+    if !report.valid {
+        if report.errors > 0 {
+            return Err(format!(
+                "validation failed for '{}': {} error(s), {} warning(s)",
+                report.name, report.errors, report.warnings
+            ));
+        }
+        return Err(format!(
+            "validation failed for '{}' under --strict: {} warning(s)",
+            report.name, report.warnings
         ));
     }
     Ok(())
@@ -1317,6 +1409,7 @@ fn print_help() {
            expander-mcp inspect <name>        Inspect template variables, includes, and history\n\
            expander-mcp graph [name] [--json] Analyze include graph, cycles, and reverse dependents\n\
            expander-mcp fmt [name] [opts]     Canonicalize frontmatter, whitespace, and line endings\n\
+           expander-mcp validate <name> [opts] Validate required params, includes, and argument types\n\
            expander-mcp lint [name] [opts]    Lint prompts for include, placeholder, and tag issues\n\
            expander-mcp search <query> [opts] Rank prompts by name, prefix, tag, and body matches\n\
            expander-mcp list [options]        List, filter, or paginate saved prompts\n\

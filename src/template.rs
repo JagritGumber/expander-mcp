@@ -855,6 +855,48 @@ pub fn placeholders(prompt: &str) -> Vec<Placeholder> {
     Blanks::scan(prompt).list
 }
 
+/// Bare lowercase/mixed `{{name}}` parameters that `expand_with` substitutes when `name=value`
+/// is supplied, in first-appearance order (excluding formal [`placeholders`] and `{{args}}`).
+pub(crate) fn bare_named_parameters(prompt: &str) -> Vec<String> {
+    let mut found = Vec::new();
+    let mut rest = prompt;
+    while let Some(index) = rest.find(['\\', '{']) {
+        rest = &rest[index..];
+        if rest.starts_with('\\') {
+            if let Some((_, _, after)) = scan_escape_run(rest) {
+                rest = after;
+            } else {
+                let slash_count = rest.bytes().take_while(|&b| b == b'\\').count();
+                rest = &rest[slash_count..];
+            }
+            continue;
+        }
+        match braces(rest) {
+            Some((inner, after)) => {
+                if inner != "args"
+                    && parse_include(inner).is_none()
+                    && parse(inner).is_none()
+                    && is_valid_param_name(inner)
+                {
+                    if !found.iter().any(|existing: &String| existing == inner) {
+                        found.push(inner.to_string());
+                    }
+                    rest = after;
+                } else if parse(inner).is_some()
+                    || parse_include(inner).is_some()
+                    || inner == "args"
+                {
+                    rest = after;
+                } else {
+                    rest = &rest[2..];
+                }
+            }
+            None => rest = &rest[1..],
+        }
+    }
+    found
+}
+
 /// The positional forms `prompt` uses, such as `$1` or `$ARGUMENTS`, in first-appearance order.
 /// Text inside a blank, such as a default of `$1`, and escaped tokens such as `\$1` are literal
 /// and not counted.
@@ -1111,16 +1153,16 @@ fn positional_index(text: &str) -> Option<usize> {
     }
 }
 
-struct ParsedToken {
-    raw: String,
-    named: Option<(String, String)>,
+pub(crate) struct ParsedToken {
+    pub(crate) raw: String,
+    pub(crate) named: Option<(String, String)>,
 }
 
 /// Splits an invocation argument string into positional tokens and `KEY=value` pairs.
 /// Supports quoted positional values (`"two words"`) and quoted named values
 /// (`KEY="value with spaces"` or `KEY='value with spaces'`). Apostrophes inside unquoted
 /// words (such as `don't`) and unclosed quotes are kept literally.
-fn tokenize_arguments(input: &str) -> Vec<ParsedToken> {
+pub(crate) fn tokenize_arguments(input: &str) -> Vec<ParsedToken> {
     let mut tokens = Vec::new();
     let mut rest = input;
 

@@ -230,7 +230,7 @@ fn mcp_serve_handles_full_stdio_protocol_session() {
     assert_eq!(responses[3]["id"], 2);
     assert_eq!(
         responses[3]["result"]["tools"].as_array().unwrap().len(),
-        14
+        15
     );
     assert_eq!(responses[4]["id"], 3);
     assert_eq!(responses[4]["result"]["structuredContent"]["saved"], true);
