@@ -59,7 +59,7 @@ Expander is also a standard Agent Skill, so [skills.sh](https://skills.sh) can i
 npx skills add JagritGumber/expander-mcp --skill xp --global
 ```
 
-This interactively detects and selects installed harnesses. MCP and Agent Skills solve different layers: the skill teaches the agent what `xp` means, while the MCP registration provides the thirteen local tools.
+This interactively detects and selects installed harnesses. MCP and Agent Skills solve different layers: the skill teaches the agent what `xp` means, while the MCP registration provides the fifteen local tools.
 
 ## Use
 
@@ -141,6 +141,10 @@ expander-mcp get review-prompt
 expander-mcp render review-prompt --trace --json
 expander-mcp show review-prompt
 expander-mcp inspect review-prompt --json
+expander-mcp graph --json
+expander-mcp fmt --check
+expander-mcp validate review-prompt FILE=src/auth.rs --strict
+expander-mcp stats --json
 expander-mcp lint --strict --json
 expander-mcp rename review-prompt rust-review
 expander-mcp copy rust-review rust-review-template
@@ -167,6 +171,35 @@ Inspect template structure (positional argument count, named variables, defaults
 ```sh
 expander-mcp inspect review-prompt
 expander-mcp inspect review-prompt --json
+```
+
+Analyze include dependencies across the entire library or focused on one prompt (edges, dependency-first topological order, direct and transitive reverse dependents, canonical cycle paths, missing targets, and unreferenced prompts):
+
+```sh
+expander-mcp graph
+expander-mcp graph shared-rules --json
+```
+
+Canonicalize prompt files deterministically (sorting and deduplicating frontmatter keys and tags, normalizing line endings to LF, and stripping trailing line whitespace while preserving body semantics; pass `--check` in CI for zero-write verification):
+
+```sh
+expander-mcp fmt --check
+expander-mcp fmt --check --json
+expander-mcp fmt
+```
+
+Dry-run validate a prompt's includes, required named and positional parameters, unused extra arguments, empty values, and type constraints (`string`, `non_empty`, `int`, `uint`, `positive_int`, `float`, `bool`, `json`, `url`, `enum(a,b)` via placeholder hints or repeatable `--type KEY=TYPE`):
+
+```sh
+expander-mcp validate review-prompt FILE=src/auth.rs
+expander-mcp validate deploy SERVICE=api RETRIES=3 --type SERVICE=enum(api,worker) --strict --json
+```
+
+Compute deterministic offline corpus statistics (prompt counts, sorted tag frequencies, max include depth, named and positional parameter counts, and `.history`/`.bak` backup storage metrics without creating or mutating files):
+
+```sh
+expander-mcp stats
+expander-mcp stats --json
 ```
 
 Lint a single prompt or the entire library statically for dangling includes, include cycles, malformed placeholders, duplicate or empty frontmatter tags, and unused default overrides (pass `--strict` to exit non-zero on warnings too):
@@ -251,6 +284,8 @@ Prompts live in `$XDG_DATA_HOME/expander-mcp/prompts` or `~/.local/share/expande
 - `expand_prompt(name, arguments?)`: resolves `{{> prompt_name}}` includes, strips frontmatter, expands placeholders in a single pass, and returns `prompt` plus any `unresolved` blanks
 - `get_prompt(name)`: returns the template body, `tags`, optional `description`, `includes` (when present), `placeholders`, `positional` forms, `version`, and any template `warnings`
 - `prompt_inspect(name)`: inspects a prompt and returns `positional_arg_count`, `uses_all_arguments`, `positional`, `named_variables`, `defaults`, `tags`, `includes`, `missing_includes`, optional `include_error`, `backup_history_count`, and `warnings`
+- `prompt_graph(name?)`: analyzes include dependencies across one prompt or the entire library, returning `nodes`, `edges`, `missing_targets`, `reverse_dependents`, optional `transitive_dependents`, `topological_order`, `has_cycles`, `cycles`, and `unreferenced`
+- `prompt_validate(name, arguments?, values?, types?, strict?)`: dry-run validates a prompt's includes, required named and positional parameters, unused extra arguments, and type or empty value constraints without modifying storage
 - `prompt_lint(name?)`: statically lints one prompt or the entire library for dangling includes, include cycles, malformed placeholders, duplicate or empty tags, and unused default overrides
 - `prompt_search(query, tag?, tags?, limit?)`: performs deterministic ranked search scoring exact name, prefix, tag, description, and body matches with snippet extraction and lexicographical tie-breaking
 - `list_prompts(prefix?, query?, tag?, tags?, cursor?, limit?)`: returns filtered, sorted `prompts` (with `tags` when present), `total`, and `nextCursor` when more pages exist
