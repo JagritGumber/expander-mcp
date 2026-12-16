@@ -2143,3 +2143,421 @@ fn cli_prune_backup_retention_dry_run_and_safety_bounds() {
     );
     assert!(env.run(&["doctor"], None).status.success());
 }
+
+#[test]
+fn cli_and_mcp_include_graph_cycles_and_reverse_dependents() {
+    let env = TempDir::new();
+
+    assert!(
+        env.run(&["set", "base", "Base guidance."], None)
+            .status
+            .success()
+    );
+    assert!(
+        env.run(&["set", "header", "Header {{> base}}"], None)
+            .status
+            .success()
+    );
+    assert!(
+        env.run(&["set", "footer", "Footer {{> base}}"], None)
+            .status
+            .success()
+    );
+    assert!(
+        env.run(
+            &["set", "app", "App {{> header}} {{> footer}} {{> missing}}"],
+            None
+        )
+        .status
+        .success()
+    );
+    assert!(
+        env.run(&["set", "orphan", "Standalone prompt."], None)
+            .status
+            .success()
+    );
+
+    // Whole-store CLI graph --json.
+    let cli_all = env.run(&["graph", "--json"], None);
+    assert!(cli_all.status.success());
+    let all_json: Value = serde_json::from_slice(&cli_all.stdout).unwrap();
+    assert_eq!(all_json["has_cycles"], false);
+    assert_eq!(
+        all_json["topological_order"],
+        json!(["base", "footer", "header", "app", "orphan"])
+    );
+    assert_eq!(
+        all_json["reverse_dependents"]["base"],
+        json!(["footer", "header"])
+    );
+    assert_eq!(all_json["unreferenced"], json!(["app", "orphan"]));
+    assert_eq!(all_json["missing_targets"], json!(["missing"]));
+
+    // Focused CLI graph on `base` reports transitive callers.
+    let cli_focus = env.run(&["graph", "base", "--json"], None);
+    assert!(cli_focus.status.success());
+    let focus_json: Value = serde_json::from_slice(&cli_focus.stdout).unwrap();
+    assert_eq!(focus_json["focus"], "base");
+    assert_eq!(
+        focus_json["transitive_dependents"],
+        json!(["app", "footer", "header"])
+    );
+
+    // Human output succeeds and avoids em-dashes.
+    let human_out = env.run(&["graph"], None);
+    assert!(human_out.status.success());
+    let human_text = String::from_utf8(human_out.stdout).unwrap();
+    assert!(human_text.contains("base <- footer, header"));
+    assert!(human_text.contains("app -> missing [missing]"));
+    assert!(!human_text.contains('\u{2014}'));
+
+    // MCP prompt_graph matches CLI JSON output for both full and focused queries.
+    let session = [
+        r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"prompt_graph","arguments":{}}}"#,
+        r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"prompt_graph","arguments":{"name":"base"}}}"#,
+        r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"prompt_graph","arguments":{"name":"does-not-exist"}}}"#,
+    ]
+    .join("\n")
+        + "\n";
+    let mcp_out = env.run(&["serve"], Some(&session));
+    assert!(mcp_out.status.success());
+    let responses: Vec<Value> = String::from_utf8(mcp_out.stdout)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(responses[0]["result"]["structuredContent"], all_json);
+    assert_eq!(responses[1]["result"]["structuredContent"], focus_json);
+    assert_eq!(responses[2]["result"]["isError"], true);
+
+    // Introduce a cycle and verify both CLI and MCP report exact canonical cycle paths.
+    assert!(
+        env.run(&["set", "cyc-a", "A {{> cyc-b}}"], None)
+            .status
+            .success()
+    );
+    assert!(
+        env.run(&["set", "cyc-b", "B {{> cyc-a}}"], None)
+            .status
+            .success()
+    );
+    let cyc_cli = env.run(&["graph", "--json"], None);
+    assert!(cyc_cli.status.success());
+    let cyc_json: Value = serde_json::from_slice(&cyc_cli.stdout).unwrap();
+    assert_eq!(cyc_json["has_cycles"], true);
+    assert_eq!(cyc_json["topological_order"], json!([]));
+    assert_eq!(cyc_json["cycles"], json!([["cyc-a", "cyc-b", "cyc-a"]]));
+}
+
+#[test]
+fn cli_fmt_canonicalizer_and_check_ci_mode() {
+    let env = TempDir::new();
+
+    let messy_raw = concat!(
+        "---\r\n",
+        "tags:\r\n",
+        "  - Security\r\n",
+        "  - rust\r\n",
+        "  - security\r\n",
+        "description:   \"Strict: audit\"   \r\n",
+        "---\r\n",
+        "\r\n",
+        "Review {{FILE}}   \t\r\n",
+        "  - check {{FOCUS=safety}}  \r\n",
+        "\r\n",
+    );
+    fs::write(env.0.join("messy.md"), messy_raw).unwrap();
+    fs::write(env.0.join("clean.md"), "Already clean.\n").unwrap();
+
+    // --check fails with non-zero status and performs zero writes.
+    let check_fail = env.run(&["fmt", "--check", "--json"], None);
+    assert!(!check_fail.status.success());
+    let check_json: Value = serde_json::from_slice(&check_fail.stdout).unwrap();
+    assert_eq!(check_json["check"], true);
+    assert_eq!(check_json["all_formatted"], false);
+    assert_eq!(check_json["changed_count"], 1);
+    assert_eq!(check_json["unchanged_count"], 1);
+    assert_eq!(
+        fs::read_to_string(env.0.join("messy.md")).unwrap(),
+        messy_raw
+    );
+
+    // Single-prompt --check on already-clean prompt succeeds.
+    assert!(env.run(&["fmt", "clean", "--check"], None).status.success());
+
+    // Format in place and verify canonical output + preserved semantics.
+    let fmt_apply = env.run(&["fmt", "--json"], None);
+    assert!(fmt_apply.status.success());
+    let apply_json: Value = serde_json::from_slice(&fmt_apply.stdout).unwrap();
+    assert_eq!(apply_json["changed_count"], 1);
+    assert_eq!(apply_json["unchanged_count"], 1);
+
+    let canonical = fs::read_to_string(env.0.join("messy.md")).unwrap();
+    assert_eq!(
+        canonical,
+        "---\ndescription: \"Strict: audit\"\ntags: [rust, security]\n---\nReview {{FILE}}\n  - check {{FOCUS=safety}}\n"
+    );
+
+    // Subsequent --check passes cleanly (idempotent) and expansion still works.
+    let check_pass = env.run(&["fmt", "--check"], None);
+    assert!(check_pass.status.success());
+    let check_human = String::from_utf8(check_pass.stdout).unwrap();
+    assert!(check_human.contains("All 2 prompt(s) are properly formatted."));
+    assert!(!check_human.contains('\u{2014}'));
+
+    let expanded = env.run(&["get", "messy", "FILE=src/auth.rs"], None);
+    assert!(expanded.status.success());
+    assert_eq!(
+        String::from_utf8(expanded.stdout).unwrap(),
+        "Review src/auth.rs\n  - check safety\n"
+    );
+}
+
+#[test]
+fn cli_and_mcp_validate_parameters_includes_and_type_constraints() {
+    let env = TempDir::new();
+
+    assert!(
+        env.run(
+            &["set", "shared", "Retries={{RETRIES: positive_int}}"],
+            None
+        )
+        .status
+        .success()
+    );
+    assert!(
+        env.run(
+            &[
+                "set",
+                "deploy",
+                "Deploy {{SERVICE}} env={{ENV=staging: enum(dev,staging,prod)}} url={{URL: url}} $1\n{{> shared}}"
+            ],
+            None
+        )
+        .status
+        .success()
+    );
+    assert!(
+        env.run(&["set", "broken", "Use {{> nonexistent}}"], None)
+            .status
+            .success()
+    );
+
+    // Missing required named and positional params fail validation cleanly.
+    let missing_out = env.run(&["validate", "deploy", "--json"], None);
+    assert!(!missing_out.status.success());
+    let missing_json: Value = serde_json::from_slice(&missing_out.stdout).unwrap();
+    assert_eq!(missing_json["valid"], false);
+    assert_eq!(
+        missing_json["missing_required"],
+        json!(["SERVICE", "URL", "RETRIES"])
+    );
+    assert_eq!(missing_json["missing_positional"], json!(["$1"]));
+
+    // Valid invocation with an extra unused arg passes without --strict, fails under --strict.
+    let extra_ok = env.run(
+        &[
+            "validate",
+            "deploy",
+            "--type",
+            "SERVICE=enum(api,worker)",
+            "--json",
+            "release-v1",
+            "SERVICE=api",
+            "RETRIES=2",
+            "ENV=prod",
+            "URL=https://deploy.example.com",
+            "EXTRA=ignored",
+        ],
+        None,
+    );
+    assert!(extra_ok.status.success());
+    let extra_json: Value = serde_json::from_slice(&extra_ok.stdout).unwrap();
+    assert_eq!(extra_json["valid"], true);
+    assert_eq!(extra_json["warnings"], 1);
+    assert_eq!(extra_json["unused_arguments"], json!(["EXTRA"]));
+    assert!(
+        extra_json["dry_run_rendered"]
+            .as_str()
+            .unwrap()
+            .contains("Deploy api env=prod url=https://deploy.example.com release-v1")
+    );
+
+    let extra_strict = env.run(
+        &[
+            "validate",
+            "deploy",
+            "--strict",
+            "release-v1",
+            "SERVICE=api",
+            "RETRIES=2",
+            "URL=https://deploy.example.com",
+            "EXTRA=ignored",
+        ],
+        None,
+    );
+    assert!(!extra_strict.status.success());
+
+    // Invalid type constraint and missing include both fail.
+    let bad_type = env.run(
+        &[
+            "validate",
+            "deploy",
+            "--json",
+            "release-v1",
+            "SERVICE=api",
+            "RETRIES=0",
+            "URL=not-a-url",
+        ],
+        None,
+    );
+    assert!(!bad_type.status.success());
+    let bad_type_json: Value = serde_json::from_slice(&bad_type.stdout).unwrap();
+    assert_eq!(bad_type_json["valid"], false);
+    assert_eq!(bad_type_json["errors"], 2);
+
+    let broken_inc = env.run(&["validate", "broken", "--json"], None);
+    assert!(!broken_inc.status.success());
+    let broken_json: Value = serde_json::from_slice(&broken_inc.stdout).unwrap();
+    assert_eq!(broken_json["missing_includes"], json!(["nonexistent"]));
+
+    // MCP prompt_validate over stdio JSON-RPC matches CLI validation behavior.
+    let session = [
+        r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"prompt_validate","arguments":{"name":"deploy"}}}"#,
+        r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"prompt_validate","arguments":{"name":"deploy","arguments":"release-v1","values":{"SERVICE":"api","RETRIES":"2","URL":"https://deploy.example.com"},"types":{"SERVICE":"enum(api,worker)"},"strict":true}}}"#,
+        r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"prompt_validate","arguments":{"name":"broken"}}}"#,
+        r#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"prompt_validate","arguments":{"name":"deploy","values":{"RETRIES":42}}}}"#,
+    ]
+    .join("\n")
+        + "\n";
+    let mcp_out = env.run(&["serve"], Some(&session));
+    assert!(mcp_out.status.success());
+    let responses: Vec<Value> = String::from_utf8(mcp_out.stdout)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(responses[0]["result"]["structuredContent"], missing_json);
+    assert_eq!(responses[1]["result"]["structuredContent"]["valid"], true);
+    assert_eq!(responses[1]["result"]["structuredContent"]["errors"], 0);
+    assert_eq!(responses[1]["result"]["structuredContent"]["warnings"], 0);
+    assert_eq!(responses[2]["result"]["structuredContent"], broken_json);
+    assert_eq!(responses[3]["result"]["isError"], true);
+}
+
+#[test]
+fn cli_stats_offline_corpus_and_backup_storage_metrics() {
+    let env = TempDir::new();
+    let fresh_dir = env.0.join("uninitialized");
+
+    // Read-only on uninitialized store: never creates directory.
+    let empty_out = Command::new(env!("CARGO_BIN_EXE_expander-mcp"))
+        .env("EXPANDER_MCP_DIR", &fresh_dir)
+        .args(["stats", "--json"])
+        .output()
+        .unwrap();
+    assert!(empty_out.status.success());
+    assert!(!fresh_dir.exists());
+    let empty_json: Value = serde_json::from_slice(&empty_out.stdout).unwrap();
+    assert_eq!(empty_json["prompt_count"], 0);
+    assert_eq!(empty_json["max_include_depth"], 0);
+    assert_eq!(empty_json["backups"]["total_backup_files"], 0);
+
+    // Populate store with tagged prompts, nested includes, params, and backup revisions.
+    assert!(
+        env.run(&["set", "leaf", "--tag", "rust", "Leaf {{ENV=prod}}"], None)
+            .status
+            .success()
+    );
+    assert!(
+        env.run(
+            &[
+                "set",
+                "mid",
+                "--tag",
+                "rust,security",
+                "--description",
+                "Mid layer",
+                "Mid {{> leaf}} {{FILE}}"
+            ],
+            None
+        )
+        .status
+        .success()
+    );
+    assert!(
+        env.run(
+            &[
+                "set",
+                "top",
+                "--tag",
+                "security",
+                "Top v1 {{> mid}} $1 {{NOTES?}}"
+            ],
+            None
+        )
+        .status
+        .success()
+    );
+    assert!(
+        env.run(
+            &[
+                "set",
+                "top",
+                "--tag",
+                "security",
+                "Top v2 {{> mid}} $1 {{NOTES?}}"
+            ],
+            None
+        )
+        .status
+        .success()
+    );
+
+    let stats_json_out = env.run(&["stats", "--json"], None);
+    assert!(stats_json_out.status.success());
+    let report: Value = serde_json::from_slice(&stats_json_out.stdout).unwrap();
+    assert_eq!(report["prompt_count"], 3);
+    assert_eq!(report["readable_prompt_count"], 3);
+    assert_eq!(report["tagged_prompt_count"], 3);
+    assert_eq!(report["described_prompt_count"], 1);
+    assert_eq!(report["max_include_depth"], 2);
+    assert_eq!(report["has_include_cycles"], false);
+    assert_eq!(
+        report["tag_frequencies"],
+        json!([
+            {"tag": "rust", "count": 2},
+            {"tag": "security", "count": 2}
+        ])
+    );
+    assert_eq!(report["parameters"]["total_named_parameters"], 3);
+    assert_eq!(report["parameters"]["required_named_parameters"], 1);
+    assert_eq!(report["parameters"]["optional_named_parameters"], 1);
+    assert_eq!(report["parameters"]["defaulted_named_parameters"], 1);
+    assert_eq!(report["parameters"]["prompts_with_positional_args"], 1);
+    assert_eq!(report["backups"]["prompts_with_backups"], 1);
+    assert_eq!(report["backups"]["history_revision_count"], 1);
+    assert_eq!(report["backups"]["legacy_backup_count"], 1);
+    assert_eq!(report["backups"]["total_backup_files"], 2);
+    assert!(report["backups"]["total_backup_bytes"].as_u64().unwrap() > 0);
+
+    // Human output works and completions include all Wave 6 commands.
+    let human = env.run(&["stats"], None);
+    assert!(human.status.success());
+    let human_text = String::from_utf8(human.stdout).unwrap();
+    assert!(human_text.contains("Prompts: 3 total"));
+    assert!(human_text.contains("max depth 2"));
+    assert!(!human_text.contains('\u{2014}'));
+
+    for shell in ["bash", "zsh", "fish"] {
+        let comp = env.run(&["completions", shell], None);
+        assert!(comp.status.success());
+        let script = String::from_utf8(comp.stdout).unwrap();
+        for cmd in ["graph", "fmt", "validate", "stats"] {
+            assert!(
+                script.contains(cmd),
+                "missing '{cmd}' in {shell} completions"
+            );
+        }
+    }
+}
