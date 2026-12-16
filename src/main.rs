@@ -11,6 +11,7 @@ mod lint;
 mod mcp;
 mod search;
 mod setup;
+mod stats;
 mod store;
 mod template;
 mod validate;
@@ -57,6 +58,7 @@ fn run() -> Result<(), String> {
         "graph" => cli_graph(&rest),
         "fmt" => cli_fmt(&rest),
         "validate" => cli_validate(&rest),
+        "stats" => cli_stats(&rest),
         "lint" => cli_lint(&rest),
         "search" => cli_search(&rest),
         "list" | "ls" => cli_list(&rest),
@@ -555,6 +557,30 @@ fn cli_validate(args: &[String]) -> Result<(), String> {
             "validation failed for '{}' under --strict: {} warning(s)",
             report.name, report.warnings
         ));
+    }
+    Ok(())
+}
+
+fn cli_stats(args: &[String]) -> Result<(), String> {
+    let mut as_json = false;
+    for arg in args {
+        if arg == "--json" {
+            as_json = true;
+        } else {
+            return Err("usage: expander-mcp stats [--json]".into());
+        }
+    }
+
+    let store = PromptStore::from_environment()?;
+    let report = stats::collect_stats(&store)?;
+    if as_json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&report)
+                .map_err(|error| format!("could not encode stats report: {error}"))?
+        );
+    } else {
+        print!("{}", stats::format_human(&report));
     }
     Ok(())
 }
@@ -1410,6 +1436,7 @@ fn print_help() {
            expander-mcp graph [name] [--json] Analyze include graph, cycles, and reverse dependents\n\
            expander-mcp fmt [name] [opts]     Canonicalize frontmatter, whitespace, and line endings\n\
            expander-mcp validate <name> [opts] Validate required params, includes, and argument types\n\
+           expander-mcp stats [--json]        Report offline corpus, tag, depth, and backup metrics\n\
            expander-mcp lint [name] [opts]    Lint prompts for include, placeholder, and tag issues\n\
            expander-mcp search <query> [opts] Rank prompts by name, prefix, tag, and body matches\n\
            expander-mcp list [options]        List, filter, or paginate saved prompts\n\

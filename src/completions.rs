@@ -234,6 +234,14 @@ const COMMANDS: &[CommandSpec] = &[
         ],
     },
     CommandSpec {
+        name: "stats",
+        aliases: &[],
+        description: "Report offline corpus counts, tag frequencies, include depth, and backup metrics",
+        completes_prompt_names: false,
+        positional_choices: &[],
+        flags: &[FLAG_JSON],
+    },
+    CommandSpec {
         name: "lint",
         aliases: &[],
         description: "Lint prompts for include, placeholder, tag, and default issues",
