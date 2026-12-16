@@ -193,6 +193,23 @@ const COMMANDS: &[CommandSpec] = &[
         flags: &[FLAG_JSON],
     },
     CommandSpec {
+        name: "fmt",
+        aliases: &[],
+        description: "Canonicalize frontmatter keys, tags, trailing whitespace, and line endings",
+        completes_prompt_names: true,
+        positional_choices: &[],
+        flags: &[
+            FlagSpec {
+                long: "--check",
+                short: None,
+                takes_value: false,
+                description: "Check formatting without writing files (exit non-zero if changes needed)",
+                choices: &[],
+            },
+            FLAG_JSON,
+        ],
+    },
+    CommandSpec {
         name: "lint",
         aliases: &[],
         description: "Lint prompts for include, placeholder, tag, and default issues",

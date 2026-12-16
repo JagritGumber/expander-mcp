@@ -2,6 +2,7 @@ mod bundle;
 mod completions;
 mod diff;
 mod doctor;
+mod fmt;
 #[cfg(test)]
 mod fuzz_tests;
 mod graph;
@@ -53,6 +54,7 @@ fn run() -> Result<(), String> {
         "show" => cli_show(&rest),
         "inspect" => cli_inspect(&rest),
         "graph" => cli_graph(&rest),
+        "fmt" => cli_fmt(&rest),
         "lint" => cli_lint(&rest),
         "search" => cli_search(&rest),
         "list" | "ls" => cli_list(&rest),
@@ -420,6 +422,47 @@ fn cli_graph(args: &[String]) -> Result<(), String> {
         );
     } else {
         print!("{}", graph::format_human(&report));
+    }
+    Ok(())
+}
+
+fn cli_fmt(args: &[String]) -> Result<(), String> {
+    let mut name: Option<&str> = None;
+    let mut check = false;
+    let mut as_json = false;
+    for arg in args {
+        match arg.as_str() {
+            "--check" => check = true,
+            "--json" => as_json = true,
+            value if value.starts_with('-') => {
+                return Err(format!("unknown argument '{value}' for fmt"));
+            }
+            value => {
+                if name.is_some() {
+                    return Err("usage: expander-mcp fmt [<name>] [--check] [--json]".into());
+                }
+                name = Some(value);
+            }
+        }
+    }
+
+    let store = PromptStore::from_environment()?;
+    let report = fmt::format_store(&store, name, check)?;
+    if as_json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&report)
+                .map_err(|error| format!("could not encode fmt report: {error}"))?
+        );
+    } else {
+        print!("{}", fmt::format_human(&report));
+    }
+
+    if check && !report.all_formatted {
+        return Err(format!(
+            "{} prompt(s) require formatting",
+            report.changed_count
+        ));
     }
     Ok(())
 }
@@ -1273,6 +1316,7 @@ fn print_help() {
            expander-mcp show <name>           Print a prompt's template, tags, and blanks\n\
            expander-mcp inspect <name>        Inspect template variables, includes, and history\n\
            expander-mcp graph [name] [--json] Analyze include graph, cycles, and reverse dependents\n\
+           expander-mcp fmt [name] [opts]     Canonicalize frontmatter, whitespace, and line endings\n\
            expander-mcp lint [name] [opts]    Lint prompts for include, placeholder, and tag issues\n\
            expander-mcp search <query> [opts] Rank prompts by name, prefix, tag, and body matches\n\
            expander-mcp list [options]        List, filter, or paginate saved prompts\n\
